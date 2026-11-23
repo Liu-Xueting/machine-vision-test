@@ -1,0 +1,49 @@
+# 算法 Python 统一服务（YOLO + GSAM）依赖（在线开发用，版本为下限约束）
+# 在线安装：python -m pip install -r python_service/requirements.txt
+#
+# ★ 离线部署：不要用本文件！改用精确版本锁定的 requirements-offline.txt，
+#   在联网构建机下载 wheel 到 wheelhouse，再 pip install --target vendor 后整体拷贝到离线机。
+#   详见 DEPLOY.md。只部署部分能力时可跳过对应依赖，缺失的引擎返回 503。
+
+# ---- 通用 ----
+flask>=3.0
+numpy>=1.24
+opencv-python>=4.8
+
+# ---- 后端（原 Java RuoYi 接口迁移）----
+pymysql>=1.1
+bcrypt>=4.0
+PyJWT>=2.8
+
+# ---- YOLO（推理 / 预标注 / 导出）----
+ultralytics>=8.2,<9
+onnxruntime>=1.16
+# GPU 推理可改装 onnxruntime-gpu（与 onnxruntime 二选一）
+
+# ---- GSAM（GroundingDINO + SAM）----
+torch>=2.0
+torchvision>=0.15
+Pillow>=9.0
+timm>=0.9
+transformers>=4.30
+addict
+yapf
+supervision>=0.16
+
+# ---- 数据集图片去重 ----
+visualdedup>=0.2.0
+
+# ---- 图片质量筛选（BRISQUE）----
+# numpy>=2 环境下 0.1.x/0.2.x 需在代码里做缩放兼容处理（quality_core 已内置 shim）
+brisque>=0.1.0
+libsvm-official>=3.32
+
+# groundingdino 与 segment-anything 未发布到 PyPI，需按官方仓库本地安装：
+#   git clone https://github.com/IDEA-Research/GroundingDINO
+#   pip install -e GroundingDINO
+#   pip install git+https://github.com/facebookresearch/segment-anything.git
+# 离线环境可把 groundingdino / segment_anything 直接放入 site-packages（当前开发机即如此）。
+# 权重文件（开发机已就位，服务器需一并拷贝）：
+#   gsam_cpu/config/groundingdino_swint_ogc.py
+#   gsam_cpu/weights/groundingdino_swint_ogc.pth
+#   gsam_cpu/weights/sam_vit_b_01ec64.pth
