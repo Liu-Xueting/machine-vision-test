@@ -482,6 +482,7 @@ algorithm-service-offline.tar
 │   └── yolo/yolo26n.pt  # 场景首次训练的基础权重（离线无法联网下载，必须随包）
 ├── vendor/              # 全部 Python 依赖（含 pymysql/bcrypt/PyJWT）
 ├── server/data/         # 数据集 ZIP、场景、模型、记忆库（无 Java 代码）
+│   └── scenes/<场景ID>_<场景名>/   # 每个场景独立目录，便于人工辨认（旧纯 ID 目录仍兼容）
 └── web/dist/            # 前端构建产物
 ```
 

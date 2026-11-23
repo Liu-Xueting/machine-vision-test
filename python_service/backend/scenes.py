@@ -184,7 +184,7 @@ def scene_add():
                 (sid, tenant_id(), name, data.get("description"), json.dumps(class_ids, ensure_ascii=False),
                  TrainingStatus.IDLE.value, data.get("status") or "0", int(data.get("orderNum") or 0), (current_user() or {}).get("sub")),
             )
-        root = training.SCENES_DIR / sid
+        root = training.scene_dir(sid, name)
         root.mkdir(parents=True, exist_ok=True)
         if source:
             src = Path(source["weights_path"])
@@ -239,7 +239,7 @@ def scene_delete(ids: str):
         return fail("场景ID不能为空", 400)
     ph = ",".join(["%s"] * len(id_list))
     try:
-        rows = query_all(f"SELECT id,training_status FROM yolo_scene WHERE id IN ({ph})", tuple(id_list))
+        rows = query_all(f"SELECT id,name,training_status FROM yolo_scene WHERE id IN ({ph})", tuple(id_list))
         if len(rows) != len(set(id_list)):
             return fail("部分场景不存在或无权删除", 400)
         if any(r_["training_status"] in TrainingStatus.active() for r_ in rows):
@@ -247,7 +247,10 @@ def scene_delete(ids: str):
         if query_one(f"SELECT id FROM yolo_algorithm_config WHERE scene_id IN ({ph}) LIMIT 1", tuple(id_list)):
             return fail("场景已被算法配置引用，请先解除绑定", 400)
         execute(f"DELETE FROM yolo_scene WHERE id IN ({ph})", tuple(id_list))
-        for sid in id_list:
+        for row in rows:
+            sid = str(row["id"])
+            # 删除带场景名的新目录，以及历史纯 ID 目录
+            shutil.rmtree(training.scene_dir(sid, row.get("name")), ignore_errors=True)
             shutil.rmtree(training.SCENES_DIR / sid, ignore_errors=True)
     except Exception as exc:
         return fail(str(exc), 500)

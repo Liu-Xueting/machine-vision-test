@@ -83,6 +83,40 @@ def _storage(kind: str) -> Path:
     return MODELS_DIR if kind == "model" else SCENES_DIR
 
 
+def _safe_dir_name(name: str | None) -> str:
+    """清理场景名里不能用于目录的字符，保留中文。"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", (name or "").strip())
+    return cleaned[:60].strip(" ._")
+
+
+def _row_name(kind: str, row_id: str) -> str | None:
+    try:
+        row = _db_one(f"SELECT name FROM {_table(kind)} WHERE id=%s", (row_id,))
+        return (row or {}).get("name")
+    except Exception:
+        return None
+
+
+def scene_dir_name(row_id: Any, name: str | None) -> str:
+    """场景权重目录名：<场景ID>_<场景名>；场景名清洗后为空则退回纯 ID。"""
+    safe = _safe_dir_name(name)
+    return f"{row_id}_{safe}" if safe else str(row_id)
+
+
+def scene_dir(row_id: Any, name: str | None = None) -> Path:
+    """场景在 scenes 根目录下的实际目录（带场景名，便于区分）。"""
+    if name is None:
+        name = _row_name("scene", str(row_id))
+    return SCENES_DIR.resolve() / scene_dir_name(row_id, name)
+
+
+def _storage_dir(kind: str, row_id: str) -> Path:
+    """模型/场景的训练与权重输出目录。场景带名称，模型仍用纯 ID。"""
+    if kind == "scene":
+        return scene_dir(row_id)
+    return _storage(kind).resolve() / str(row_id)
+
+
 def _jload(value: Any, default: Any) -> Any:
     if value is None or value == "":
         return default
@@ -186,9 +220,13 @@ def _resolve_weights(kind: str, row_id: str, checkpoint: str | None) -> str:
         if p.is_file():
             return str(p)
         raise ValueError("续训断点文件不存在")
-    best = _storage(kind).resolve() / str(row_id) / "best.pt"
+    best = _storage_dir(kind, row_id) / "best.pt"
     if best.is_file():
         return str(best)
+    # 兼容旧布局：场景曾用纯 <场景ID> 作为目录名
+    legacy = _storage(kind).resolve() / str(row_id) / "best.pt"
+    if legacy.is_file():
+        return str(legacy)
     # 首次训练：把基础权重解析为绝对路径。绝不能把裸文件名（如 yolo26n.pt）
     # 直接交给 ultralytics，否则它会尝试联网下载，离线服务器必然失败。
     return _resolve_base_weights_path()
@@ -231,7 +269,7 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
         _db_write(f"UPDATE {table} SET training_status=%s,training_message=%s,training_started_at=NOW() WHERE id=%s",
                   (TrainingStatus.RUNNING.value, "正在准备训练数据", row_id))
         run_name = "run_" + time.strftime("%Y%m%d_%H%M%S_") + f"{int(time.time() * 1000) % 1000:03d}"
-        project = storage / str(row_id)
+        project = _storage_dir(kind, str(row_id))
         run_dir = project / run_name
         project.mkdir(parents=True, exist_ok=True)
         with _lock:
@@ -299,7 +337,7 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
         best = run_dir / "weights" / "best.pt"
         if not best.is_file():
             raise ValueError("训练结束但未生成 best.pt 权重文件")
-        stable = storage / str(row_id) / "best.pt"
+        stable = project / "best.pt"
         shutil.copyfile(best, stable)
         onnx = run_dir / "weights" / "best.onnx"
         if onnx.is_file():
