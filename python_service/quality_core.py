@@ -10,7 +10,10 @@
 
 from __future__ import annotations
 
+import os
 import zipfile
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,9 @@ DEFAULT_THRESHOLD = 50.0
 MIN_THRESHOLD = 0.0
 MAX_THRESHOLD = 100.0
 _BRISQUE_PATCHED = False
+# 并行进程数上限：BRISQUE 为纯 CPU 计算（libsvm + scipy），不使用 GPU。
+MAX_WORKERS = 8
+_WORKER_ENGINE: Any = None
 
 
 def _import_brisque():
@@ -64,6 +70,26 @@ def _decode_rgb(data: bytes) -> np.ndarray:
         return np.asarray(image.convert("RGB"))
 
 
+def _worker_count() -> int:
+    """并行进程数：CPU 核数与 MAX_WORKERS 取小；环境变量 QUALITY_WORKERS 可覆盖。"""
+    env = os.environ.get("QUALITY_WORKERS", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return int(env)
+    return max(1, min(os.cpu_count() or 1, MAX_WORKERS))
+
+
+def _init_worker() -> None:
+    """子进程初始化：每个进程只加载一次 BRISQUE 模型。"""
+    global _WORKER_ENGINE
+    BRISQUE = _import_brisque()
+    _WORKER_ENGINE = BRISQUE(url=False)
+
+
+def _score_one(data: bytes) -> float:
+    """子进程内对单张图片计算 BRISQUE 分数。"""
+    return float(_WORKER_ENGINE.score(_decode_rgb(data)))
+
+
 def assess_quality(
     archive: Path,
     threshold: float = DEFAULT_THRESHOLD,
@@ -76,16 +102,28 @@ def assess_quality(
         threshold: 分数阈值，高于此值的图片视为低质量
         exclude_paths: 已在重复检测阶段决定剔除的相对路径，跳过不再评分
     """
-    BRISQUE = _import_brisque()
-    # 初始化一次模型（加载默认 SVM 模型），全量图片复用
-    engine = BRISQUE(url=False)
+    _import_brisque()  # 提前校验依赖，缺失时在主进程直接报错
     excluded = set(exclude_paths or [])
 
     low_quality: list[dict[str, Any]] = []
     total_scanned = 0
     expanded = 0
     failures: list[dict[str, str]] = []
-    with zipfile.ZipFile(archive) as zip_file:
+
+    def settle(rel: str, data: bytes, future: Future) -> None:
+        try:
+            score = future.result()
+            if score > threshold:
+                low_quality.append({"path": rel, "score": round(score, 2), "data": data})
+        except Exception as exc:  # noqa: BLE001 - 单张失败不影响其余
+            failures.append({"path": rel, "message": str(exc)})
+
+    workers = _worker_count()
+    # 滑动窗口：最多同时在途 workers*2 张，避免把整包图片一次性塞进内存
+    window = workers * 2
+    with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as pool, \
+            zipfile.ZipFile(archive) as zip_file:
+        pending: deque[tuple[str, bytes, Future]] = deque()
         for info in zip_file.infolist():
             if info.is_dir():
                 continue
@@ -97,13 +135,11 @@ def assess_quality(
             if expanded > MAX_EXPANDED_BYTES:
                 raise ValueError("图片解压后总量超过 10 GB 限制")
             total_scanned += 1
-            try:
-                image = _decode_rgb(data)
-                score = float(engine.score(image))
-                if score > threshold:
-                    low_quality.append({"path": rel, "score": round(score, 2), "data": data})
-            except Exception as exc:  # noqa: BLE001 - 单张失败不影响其余
-                failures.append({"path": rel, "message": str(exc)})
+            pending.append((rel, data, pool.submit(_score_one, data)))
+            while len(pending) >= window:
+                settle(*pending.popleft())
+        while pending:
+            settle(*pending.popleft())
 
     # 生成缩略图 data URL（只针对低质量图片），复用 dedup_core 的实现
     from .dedup_core import thumb_from_bytes

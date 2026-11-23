@@ -975,6 +975,7 @@ def dataset_import():
                         old_p.unlink()
                 except Exception:
                     pass
+            return ok({"id": dataset_id})
         else:
             raw = request.form.get("dataset")
             data = json.loads(raw) if raw else {}
@@ -993,7 +994,7 @@ def dataset_import():
                 )
             _replace_relations(conn, did, data.get("labelIds"), uid)
             conn.commit()
-        return ok()
+            return ok({"id": did})
     except ValueError as exc:
         conn.rollback()
         return fail(str(exc), 400)

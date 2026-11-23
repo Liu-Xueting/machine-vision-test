@@ -25,10 +25,16 @@ torch>=2.0
 torchvision>=0.15
 Pillow>=9.0
 timm>=0.9
-transformers>=4.30
+# GroundingDINO 使用旧版 API get_extended_attention_mask，transformers 需锁定 <=4.37.2
+# （离线锁文件为 4.37.2；装最新版会报 'BertModel' object has no attribute 'get_extended_attention_mask'）
+transformers>=4.30,<=4.37.2
 addict
 yapf
 supervision>=0.16
+# groundingdino 的 models 导入链会引用 visualizer，后者依赖 matplotlib + pycocotools
+matplotlib>=3.5
+pycocotools>=2.0
+scipy>=1.9
 
 # ---- 数据集图片去重 ----
 visualdedup>=0.2.0

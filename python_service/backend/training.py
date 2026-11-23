@@ -40,9 +40,28 @@ DEFAULTS = {
     "imgsz": int(os.environ.get("YOLO_TRAINING_IMGSZ", "640")),
     "freeze": int(os.environ.get("YOLO_TRAINING_FREEZE", "10")),
     "lr0": float(os.environ.get("YOLO_TRAINING_LR0", "0.001")),
-    "device": os.environ.get("YOLO_TRAINING_DEVICE", "cpu"),
+    # 训练数据加载线程；GPU 训练时不要用 0，否则数据加载会成为瓶颈
+    "workers": int(os.environ.get("YOLO_TRAINING_WORKERS", "4")),
     "exportOnnx": os.environ.get("YOLO_TRAINING_EXPORT_ONNX", "true").lower() in ("1", "true", "yes"),
 }
+
+
+def _resolve_training_device(requested: Any = None) -> str:
+    """训练设备：请求显式指定 > 环境变量 YOLO_TRAINING_DEVICE > 自动（有 GPU 用 0，否则 cpu）。
+
+    注意：这是训练子进程的 --device，与启动服务的 --device（推理引擎）相互独立。
+    """
+    text = str(requested or "").strip()
+    if not text:
+        text = str(os.environ.get("YOLO_TRAINING_DEVICE", "") or "").strip()
+    if text:
+        return text
+    try:
+        import torch
+
+        return "0" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
 
 PROGRESS_RE = re.compile(r"TRAIN_PROGRESS:(\d+):(\d+)")
 
@@ -287,7 +306,8 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
                "--resume-from" if resume else "--weights", weights,
                "--epochs", str(int(params.get("epochs") or DEFAULTS["epochs"])),
                "--imgsz", str(int(params.get("imgsz") or DEFAULTS["imgsz"])),
-               "--device", str(params.get("device") or DEFAULTS["device"]),
+               "--device", _resolve_training_device(params.get("device")),
+               "--workers", str(int(params.get("workers") if params.get("workers") is not None else DEFAULTS["workers"])),
                "--freeze", str(int(params.get("freeze") if params.get("freeze") is not None else DEFAULTS["freeze"])),
                "--lr0", str(float(params.get("lr0") if params.get("lr0") is not None else DEFAULTS["lr0"])),
                "--project", str(project), "--name", run_name]

@@ -527,6 +527,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, 
 import { createImageAnnotator, ShapeType } from '@annotorious/annotorious';
 import type { Color, ImageAnnotation, ImageAnnotator, Rectangle } from '@annotorious/annotorious';
 import '@annotorious/annotorious/annotorious.css';
+import { ElLoading } from 'element-plus';
 import type { UploadFile, UploadFiles, UploadInstance, TableInstance } from 'element-plus';
 import {
   addYoloDataset,
@@ -575,6 +576,22 @@ const qualityResult = ref<DatasetQualityVO | null>(null);
 const qualitySelected = ref<string[]>([]);
 /** 重复检测阶段已决定剔除的路径（进入质量筛选时作为已排除传入） */
 const pendingExcluded = ref<string[]>([]);
+/**
+ * 点击“确定”时固定的导入快照（文件 + 表单）。导入弹窗会在提交后立即关闭，
+ * 关闭会触发 resetImport 清空 uploadFile/importForm，所以后续流程只读这份快照。
+ */
+type ImportSnapshot = { file: File; form: typeof importForm };
+let pendingImport: ImportSnapshot | null = null;
+/** 全屏 loading：处理期间阻止重复操作，并告知用户正在处理 */
+let processingLoading: ReturnType<typeof ElLoading.service> | null = null;
+const showProcessing = (text: string) => {
+  processingLoading?.close();
+  processingLoading = ElLoading.service({ lock: true, text, background: 'rgba(0, 0, 0, 0.6)' });
+};
+const hideProcessing = () => {
+  processingLoading?.close();
+  processingLoading = null;
+};
 /** 所有重复图片路径（新数据集里的图），用于全选/全不选与统计。 */
 const dedupAllPaths = computed(() => dedupResult.value?.discardPaths ?? []);
 /** 平铺所有分组里的重复图片，弹窗用一个网格直接展示。 */
@@ -861,23 +878,23 @@ const handleFileRemove = (_file: UploadFile, files: UploadFiles) => {
 };
 
 /** 构造导入用的 FormData（不含 excludePaths）。 */
-const buildImportForm = (): FormData => {
+const buildImportForm = (snapshot: ImportSnapshot): FormData => {
+  const { file, form } = snapshot;
   const body = new FormData();
-  if (!uploadFile.value) return body;
-  body.append('file', uploadFile.value);
-  if (importForm.toExisting) {
-    body.append('datasetId', String(importForm.datasetId));
+  body.append('file', file);
+  if (form.toExisting) {
+    body.append('datasetId', String(form.datasetId));
   } else {
     body.append(
       'dataset',
       new Blob(
         [
           JSON.stringify({
-            name: importForm.name.trim(),
+            name: form.name.trim(),
             description: '',
-            dataType: importForm.dataType,
+            dataType: form.dataType,
             orderNum: 0,
-            labelIds: importForm.labelIds
+            labelIds: form.labelIds
           })
         ],
         { type: 'application/json' }
@@ -887,26 +904,33 @@ const buildImportForm = (): FormData => {
   return body;
 };
 
-/** 真正执行导入；excludePaths 为用户确认剔除的图片相对路径。 */
-const doImport = async (body: FormData, excludePaths: string[]) => {
+/** 真正执行导入；excludePaths 为用户确认剔除的图片相对路径。导入成功后进入数据集详情。 */
+const doImport = async (snapshot: ImportSnapshot, excludePaths: string[]) => {
+  const body = buildImportForm(snapshot);
   body.append('excludePaths', JSON.stringify(excludePaths));
   importLoading.value = true;
+  showProcessing('正在导入数据集，图片较多时需要一些时间，请勿关闭页面…');
+  let datasetId: string | number | undefined;
   try {
-    await importYoloDataset(body);
+    const res = await importYoloDataset(body);
+    datasetId = res?.data?.id;
     proxy?.$modal.msgSuccess(excludePaths.length ? `导入成功，已剔除 ${excludePaths.length} 张图片` : '导入成功');
-    // 三个弹窗都要关闭：质量筛选确认弹窗原先漏关，导致导入成功后仍停留在弹窗，
-    // 用户误以为失败而重复点击导入（此时文件已被消费，后端报“缺少 ZIP 文件字段 file”）。
     importDialog.visible = false;
     dedupDialog.visible = false;
     qualityDialog.visible = false;
+    pendingImport = null;
     await getList();
     await loadOptions();
   } catch (error) {
     // 自己吞掉导入异常，避免被 runQualityCheck 的 catch 误报成“图片质量筛选失败”
     proxy?.$modal.msgError('数据集导入失败，请稍后重试');
+    return;
   } finally {
     importLoading.value = false;
+    hideProcessing();
   }
+  // 进入详情（标注页）放在 try 之外，其失败不应被误报为“导入失败”
+  if (datasetId) await openAnnotation({ id: datasetId } as YoloDatasetVO).catch(() => undefined);
 };
 
 const submitImport = async () => {
@@ -922,12 +946,19 @@ const submitImport = async () => {
     proxy?.$modal.msgError('请输入新数据集名称');
     return;
   }
+  // 点击确定：固定快照、关闭导入弹窗，用全屏 loading 告知用户正在处理
+  pendingImport = {
+    file: uploadFile.value,
+    form: { ...importForm, labelIds: [...importForm.labelIds] }
+  };
+  importDialog.visible = false;
   // 第一层：检测重复图片
   dedupLoading.value = true;
+  showProcessing('正在检测重复图片，大文件可能需要数分钟，请勿关闭页面…');
   try {
     const detectBody = new FormData();
-    detectBody.append('file', uploadFile.value);
-    if (importForm.toExisting) detectBody.append('datasetId', String(importForm.datasetId));
+    detectBody.append('file', pendingImport.file);
+    if (pendingImport.form.toExisting) detectBody.append('datasetId', String(pendingImport.form.datasetId));
     const res = await detectDatasetDuplicates(detectBody);
     const data = res.data;
     // 无论有没有重复，都展示第一层结果，由用户点「下一步」进入质量筛选
@@ -938,6 +969,7 @@ const submitImport = async () => {
     proxy?.$modal.msgError('重复图片检测失败，请稍后重试');
   } finally {
     dedupLoading.value = false;
+    hideProcessing();
   }
 };
 
@@ -950,10 +982,12 @@ const confirmDedupImport = async () => {
 
 /** 第二层：质量筛选（在重复检测之后），excludePaths 为已决定剔除的图片。 */
 const runQualityCheck = async (excludePaths: string[]) => {
+  if (!pendingImport) return;
   qualityLoading.value = true;
+  showProcessing('正在进行图片质量筛选（逐张计算评分），图片较多时需要较长时间，请勿关闭页面…');
   try {
     const qualityBody = new FormData();
-    qualityBody.append('file', uploadFile.value!);
+    qualityBody.append('file', pendingImport.file);
     if (excludePaths.length) qualityBody.append('excludePaths', JSON.stringify(excludePaths));
     const res = await detectDatasetLowQuality(qualityBody);
     const data = res.data;
@@ -965,13 +999,15 @@ const runQualityCheck = async (excludePaths: string[]) => {
     proxy?.$modal.msgError('图片质量筛选失败，请稍后重试');
   } finally {
     qualityLoading.value = false;
+    hideProcessing();
   }
 };
 
 /** 质量弹窗确认：合并两层要剔除的图片后导入。 */
 const confirmQualityImport = async () => {
+  if (!pendingImport) return;
   const excluded = Array.from(new Set([...pendingExcluded.value, ...qualitySelected.value]));
-  await doImport(buildImportForm(), excluded);
+  await doImport(pendingImport, excluded);
 };
 
 const openLabels = (row: YoloDatasetVO) => {
