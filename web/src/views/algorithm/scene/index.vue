@@ -403,6 +403,10 @@ const getList = async () => {
   } finally {
     loading.value = false;
   }
+  // 清理已不在训练中的实时缓存，避免旧的 RUNNING 覆盖刷新后的 PAUSED（导致不出现「继续」）
+  sceneList.value.forEach((scene) => {
+    if (!isTrainingScene(scene)) delete liveSceneMap[String(scene.id)];
+  });
   const trainingRow = sceneList.value.find((scene) => isTrainingScene(scene));
   if (trainingRow) {
     if (!refreshTimer || String(trainingSceneId.value ?? '') !== String(trainingRow.id)) startTrainingPolling(trainingRow.id);
@@ -680,28 +684,41 @@ const handleTrainDatasetsChange = async () => {
   // 提交顺序与展示顺序保持一致（后端会按类别下标再次排序）
   trainForm.datasetIds = selectedDatasets.value.map((dataset) => dataset.id);
 
-  // 本次标签 = 所有选中数据集标签的并集，按类别顺序排列
-  const unionLabelIds = new Set<string>();
-  selectedDatasets.value.forEach((dataset) => dataset.labels.forEach((label) => unionLabelIds.add(String(label.id))));
-  const orderedSelected = orderedClasses.filter((item) => unionLabelIds.has(String(item.labelId)));
-  trainForm.labelIds = orderedSelected.map((item) => item.labelId);
+  // 本次训练类别 = 场景已有类别（全部保留）+ 选中数据集新增类别，按类别下标顺序。
+  // 全量训练不能丢旧类别，所以这里不再只取本次数据集的标签并集。
+  trainForm.labelIds = orderedClasses.map((item) => item.labelId);
 
-  // 类别 ↔ 数据集 对照行：同一类别被多个数据集包含时各占一行，类别下标相同
+  // 类别 ↔ 数据集 对照行：同一类别被多个数据集包含时各占一行；旧类别若不在本次
+  // 选中的数据集中，标注为“历史数据”（后端会合并场景历史数据集一起训练）。
   const sceneLabelKeys = new Set(sceneLabels.map((label) => String(label.labelId)));
   const rows: typeof trainClassRows.value = [];
-  orderedSelected.forEach((item) => {
-    selectedDatasets.value.forEach((dataset) => {
-      if (!dataset.labels.some((label) => String(label.id) === String(item.labelId))) return;
+  orderedClasses.forEach((item) => {
+    const containing = selectedDatasets.value.filter((dataset) =>
+      dataset.labels.some((label) => String(label.id) === String(item.labelId))
+    );
+    if (containing.length) {
+      containing.forEach((dataset) => {
+        rows.push({
+          key: `${String(item.labelId)}-${String(dataset.id)}`,
+          labelId: item.labelId,
+          labelName: item.name,
+          classIndex: item.classIndex,
+          datasetName: dataset.name,
+          imageCount: dataset.imageCount,
+          isNew: !sceneLabelKeys.has(String(item.labelId))
+        });
+      });
+    } else {
       rows.push({
-        key: `${String(item.labelId)}-${String(dataset.id)}`,
+        key: `${String(item.labelId)}-history`,
         labelId: item.labelId,
         labelName: item.name,
         classIndex: item.classIndex,
-        datasetName: dataset.name,
-        imageCount: dataset.imageCount,
-        isNew: !sceneLabelKeys.has(String(item.labelId))
+        datasetName: '历史数据',
+        imageCount: undefined,
+        isNew: false
       });
-    });
+    }
   });
   trainClassRows.value = rows;
 };
@@ -739,16 +756,37 @@ const submitTrain = async () => {
   }
 };
 const handlePause = async (row: SceneVO) => {
-  await proxy?.$modal.confirm(`确认暂停场景“${row.name}”的训练吗？`);
-  await stopSceneTraining(row.id);
-  proxy?.$modal.msgSuccess('已发送暂停训练指令');
-  await getList();
+  try {
+    await proxy?.$modal.confirm(`确认暂停场景“${row.name}”的训练吗？`);
+  } catch {
+    return;
+  }
+  try {
+    await stopSceneTraining(row.id);
+    // 清掉轮询残留的 RUNNING 实时数据，否则会覆盖刷新后的 PAUSED，导致不出现「继续」按钮
+    delete liveSceneMap[String(row.id)];
+    clearTrainingPolling();
+    proxy?.$modal.msgSuccess('已暂停训练');
+    await getList();
+  } catch (e: any) {
+    proxy?.$modal.alertWarning(e?.message || '暂停训练失败，请稍后重试');
+  }
 };
 const handleResume = async (row: SceneVO) => {
-  await proxy?.$modal.confirm(`确认从暂停处继续训练场景“${row.name}”吗？`);
-  await resumeSceneTraining(row.id);
-  proxy?.$modal.msgSuccess('已发送继续训练指令');
-  await getList();
+  try {
+    await proxy?.$modal.confirm(`确认从暂停处继续训练场景“${row.name}”吗？`);
+  } catch {
+    return;
+  }
+  try {
+    await resumeSceneTraining(row.id);
+    delete liveSceneMap[String(row.id)];
+    clearTrainingPolling();
+    proxy?.$modal.msgSuccess('已继续训练');
+    await getList();
+  } catch (e: any) {
+    proxy?.$modal.alertWarning(e?.message || '继续训练失败，请稍后重试');
+  }
 };
 
 onMounted(async () => {

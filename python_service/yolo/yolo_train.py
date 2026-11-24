@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 import traceback
 from pathlib import Path
@@ -48,6 +50,94 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--export-imgsz", type=int, default=None, help="ONNX 导出尺寸，默认同 --imgsz")
     parser.add_argument("--opset", type=int, default=12, help="ONNX opset，默认 12")
     return parser.parse_args(argv)
+
+
+def _data_names(data_path: Path) -> list[str]:
+    """读取 data.yaml 的 names，按索引顺序返回。"""
+    try:
+        import yaml
+
+        cfg = yaml.safe_load(Path(data_path).read_text(encoding="utf-8")) or {}
+        names = cfg.get("names")
+        if isinstance(names, dict):
+            try:
+                keys = sorted(names, key=lambda key: int(key))
+            except Exception:
+                keys = sorted(names)
+            return [str(names[key]) for key in keys]
+        if isinstance(names, list):
+            return [str(item) for item in names]
+    except Exception:
+        pass
+    return []
+
+
+def _sync_model_names(model: YOLO, data_path: Path) -> None:
+    """把模型的类别名/顺序强制对齐到本次 data.yaml，避免旧权重的类别顺序残留。
+
+    追加类别时 base 权重可能只有旧的几个类别，ultralytics 重建检测头后若 names
+    仍沿用旧 ckpt，推理按场景 class_label_ids 映射就会出现“纸巾被识别成手机”。
+    """
+    names = _data_names(data_path)
+    if not names:
+        return
+    mapping = {index: name for index, name in enumerate(names)}
+    try:
+        if getattr(model, "model", None) is not None:
+            model.model.names = dict(mapping)
+        model.names = dict(mapping)  # type: ignore[attr-defined]
+    except Exception:
+        pass
+    print(f"TRAIN_NAMES:{json.dumps(mapping, ensure_ascii=False)}", flush=True)
+
+
+def _install_head_transfer(model: YOLO, data_path: Path) -> None:
+    """类别数增加时，保留旧类别的检测头分类权重，避免重建检测头把旧类知识清零。
+
+    ultralytics 在 nc 变化时会重建 Detect 头；这里在 ``on_pretrain_routine_end``
+    回调里把旧头的分类通道按索引复制到新头的前 old_nc 个通道，新增类别保持初始化值。
+    失败只告警，不影响正常训练。
+    """
+    names = _data_names(data_path)
+    if not names:
+        return
+    try:
+        head = model.model[-1]
+        old_nc = int(getattr(head, "nc", 0) or 0)
+        if old_nc <= 0 or len(names) <= old_nc:
+            return
+        old_layers = []
+        for seq in head.cv3:
+            layer = seq[-1]
+            old_layers.append(
+                (layer.weight.detach().clone(), None if layer.bias is None else layer.bias.detach().clone())
+            )
+    except Exception:
+        return
+
+    def transfer(trainer) -> None:
+        try:
+            import torch
+
+            new_head = trainer.model.model[-1]
+            for (old_weight, old_bias), seq in zip(old_layers, new_head.cv3):
+                layer = seq[-1]
+                n_old = int(old_weight.shape[0])
+                n_new = int(layer.weight.shape[0])
+                if n_new <= n_old or tuple(old_weight.shape[1:]) != tuple(layer.weight.shape[1:]):
+                    continue
+                with torch.no_grad():
+                    layer.weight[:n_old].copy_(old_weight)
+                    if old_bias is not None and layer.bias is not None:
+                        layer.bias[:n_old].copy_(old_bias)
+            print(f"TRAIN_HEAD_TRANSFER:old_nc={old_nc},new_nc={len(names)}", flush=True)
+        except Exception as exc:  # noqa: BLE001 - 迁移失败不阻断训练
+            print(f"[WARN] 检测头权重迁移失败：{exc}", flush=True)
+
+    try:
+        model.add_callback("on_pretrain_routine_end", transfer)
+    except Exception as exc:  # noqa: BLE001 - 旧版本回调名不支持时忽略
+        print(f"[WARN] 注册检测头权重迁移回调失败：{exc}", flush=True)
 
 
 def resolve_best_weights(model: YOLO, project: Path, name: str) -> Path | None:
@@ -79,6 +169,11 @@ def main(argv: list[str] | None = None) -> None:
         model = YOLO(str(args.resume_from))
     else:
         model = YOLO(args.weights)
+        # 追加类别时旧权重只有部分类别，必须显式按本次 data.yaml 同步 names，
+        # 避免旧 ckpt 的类别顺序残留导致推理时类别下标错位（如纸巾被映射成手机）。
+        _sync_model_names(model, args.data)
+        # 类别数增加时迁移旧类别的检测头权重，避免重建检测头后旧类知识被清零。
+        _install_head_transfer(model, args.data)
 
     def report_progress(trainer) -> None:
         print(f"TRAIN_PROGRESS:{trainer.epoch + 1}:{trainer.epochs}", flush=True)
@@ -93,7 +188,9 @@ def main(argv: list[str] | None = None) -> None:
         project=str(args.project),
         name=args.name,
         exist_ok=True,
-        plots=False,
+        # 默认生成混淆矩阵等图表（<run>/confusion_matrix.png、results.csv）。
+        # 如磁盘紧张可设 YOLO_TRAIN_PLOTS=0 关闭。
+        plots=os.environ.get("YOLO_TRAIN_PLOTS", "1") != "0",
         verbose=True,
     )
     if args.resume_from is not None:
@@ -104,6 +201,21 @@ def main(argv: list[str] | None = None) -> None:
     if args.lr0 is not None:
         train_kwargs["lr0"] = args.lr0
     model.train(**train_kwargs)
+    try:
+        final_names = {int(key): str(value) for key, value in (model.names or {}).items()}
+        print(f"TRAIN_NAMES_FINAL:{json.dumps(final_names, ensure_ascii=False)}", flush=True)
+    except Exception:
+        pass
+    # 输出每类 mAP（来自训练结束时的验证指标），便于确认少数类是否真的学到了
+    try:
+        box = model.trainer.metrics.box
+        names = model.names or {}
+        per_class = {}
+        for index, ap in enumerate(box.maps):
+            per_class[str(names.get(index, index))] = round(float(ap), 4)
+        print(f"TRAIN_PER_CLASS_AP:{json.dumps(per_class, ensure_ascii=False)}", flush=True)
+    except Exception:
+        pass
 
     if args.no_export:
         return

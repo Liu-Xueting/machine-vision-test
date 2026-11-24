@@ -265,19 +265,32 @@ def scene_train(scene_id: str):
     if not row:
         return fail("场景不存在或已删除", 400)
     data = request.get_json(silent=True) or {}
-    ds_ids = data.get("datasetIds") or ([data["datasetId"]] if data.get("datasetId") else [])
-    ds_ids = [str(x) for x in ds_ids if x]
-    if not ds_ids:
+    requested_ds = data.get("datasetIds") or ([data["datasetId"]] if data.get("datasetId") else [])
+    requested_ds = [str(x) for x in requested_ds if x]
+    if not requested_ds:
         return fail("请先选择训练数据集", 400)
-    class_ids = [str(x) for x in (data.get("labelIds") or _jload(row.get("class_label_ids"), []))]
+
+    # 全量训练：本次数据集 + 场景历史数据集合并，避免只用新数据集覆盖旧类别。
+    history_ds = _jload(row.get("last_dataset_ids"), [])
+    if not history_ds and row.get("last_dataset_id"):
+        history_ds = [str(row["last_dataset_id"])]
+    ds_ids = list(dict.fromkeys([str(x) for x in history_ds if x] + requested_ds))
+
+    # 类别顺序：场景已有类别保持原下标在前，本次新增类别追加到末尾
+    # （ultralytics 重建检测头时旧类别位置不变，避免标签错位）。
+    existing_cls = [str(x) for x in _jload(row.get("class_label_ids"), [])]
+    requested_cls = [str(x) for x in (data.get("labelIds") or [])]
+    class_ids = list(dict.fromkeys(existing_cls + requested_cls))
     if not class_ids:
         return fail("请先选择训练类别", 400)
+
     conn = get_db()
     try:
         with conn.cursor() as cur:
             cur.execute(
                 "UPDATE yolo_scene SET last_dataset_id=%s,last_dataset_ids=%s,pending_class_label_ids=%s,"
-                "training_status=%s,training_message='正在启动训练',training_count=training_count+1,update_time=NOW() WHERE id=%s",
+                "training_status=%s,training_progress=0,training_message='正在启动训练',"
+                "training_count=training_count+1,training_finished_at=NULL,update_time=NOW() WHERE id=%s",
                 (ds_ids[0], json.dumps(ds_ids, ensure_ascii=False), json.dumps(class_ids, ensure_ascii=False),
                  TrainingStatus.PENDING.value, scene_id),
             )

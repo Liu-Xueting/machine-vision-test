@@ -83,6 +83,24 @@
               <span class="control-label">自动检测</span>
               <el-switch v-model="autoDetect" :disabled="!cameraActive" @change="restartDetectLoop" />
             </div>
+            <div class="control-item">
+              <span class="control-label">抽帧间隔</span>
+              <el-input-number
+                v-model="intervalValue"
+                :min="intervalMin"
+                :max="intervalMax"
+                :step="intervalStep"
+                :precision="intervalUnit === 's' ? 2 : 0"
+                size="small"
+                controls-position="right"
+                class="interval-input"
+                @change="applyFrameInterval"
+              />
+              <el-select v-model="intervalUnit" size="small" class="interval-unit" @change="switchIntervalUnit">
+                <el-option label="毫秒" value="ms" />
+                <el-option label="秒" value="s" />
+              </el-select>
+            </div>
             <div class="control-item algorithm-bind-item">
               <span class="control-label">绑定算法</span>
               <el-select
@@ -104,7 +122,8 @@
 
           <el-alert v-if="cameraError" class="camera-error" type="error" show-icon :closable="false" :title="cameraError" />
           <p class="camera-hint">
-            采集分辨率：{{ frameSize || '—' }} · 提交尺寸上限宽 {{ maxCaptureWidth }}px · 检测框坐标为归一化结果，按画面比例绘制
+            采集分辨率：{{ frameSize || '—' }} · 提交尺寸上限宽 {{ maxCaptureWidth }}px · 抽帧间隔 {{ frameIntervalMs }}ms（约
+            {{ estimatedFps }} fps）· 检测框坐标为归一化结果，按画面比例绘制
           </p>
         </section>
 
@@ -193,6 +212,50 @@ const { proxy } = getCurrentInstance() as ComponentInternalInstance;
 /** 采集帧的最大宽度（像素），过大只会增加上传耗时 */
 const maxCaptureWidth = 640;
 const FALLBACK_COLORS = ['#409eff', '#67c23a', '#e6a23c', '#f56c6c', '#9254de', '#13c2c2', '#fa8c16'];
+
+/** ======================== 抽帧间隔配置（持久化到 localStorage） ======================== */
+const FRAME_INTERVAL_KEY = 'algorithm.camera.frameIntervalMs';
+const DEFAULT_FRAME_INTERVAL_MS = 600;
+const MIN_FRAME_INTERVAL_MS = 100;
+const MAX_FRAME_INTERVAL_MS = 60000;
+const clampFrameInterval = (value: number) => Math.min(MAX_FRAME_INTERVAL_MS, Math.max(MIN_FRAME_INTERVAL_MS, Math.round(value)));
+const loadFrameIntervalMs = (): number => {
+  try {
+    const stored = Number(localStorage.getItem(FRAME_INTERVAL_KEY));
+    return Number.isFinite(stored) && stored > 0 ? clampFrameInterval(stored) : DEFAULT_FRAME_INTERVAL_MS;
+  } catch {
+    return DEFAULT_FRAME_INTERVAL_MS;
+  }
+};
+const frameIntervalMs = ref(loadFrameIntervalMs());
+const intervalUnit = ref<'ms' | 's'>(frameIntervalMs.value % 1000 === 0 ? 's' : 'ms');
+const intervalValue = ref<number>(intervalUnit.value === 's' ? frameIntervalMs.value / 1000 : frameIntervalMs.value);
+const intervalMin = computed(() => (intervalUnit.value === 's' ? MIN_FRAME_INTERVAL_MS / 1000 : MIN_FRAME_INTERVAL_MS));
+const intervalMax = computed(() => (intervalUnit.value === 's' ? MAX_FRAME_INTERVAL_MS / 1000 : MAX_FRAME_INTERVAL_MS));
+const intervalStep = computed(() => (intervalUnit.value === 's' ? 0.1 : 100));
+const estimatedFps = computed(() => (frameIntervalMs.value > 0 ? Number((1000 / frameIntervalMs.value).toFixed(1)) : 0));
+const persistFrameInterval = (ms: number) => {
+  frameIntervalMs.value = ms;
+  try {
+    localStorage.setItem(FRAME_INTERVAL_KEY, String(ms));
+  } catch {
+    // 隐私模式等场景忽略写入失败
+  }
+};
+const applyFrameInterval = () => {
+  const raw = Number(intervalValue.value);
+  const ms = Number.isFinite(raw) ? (intervalUnit.value === 's' ? raw * 1000 : raw) : frameIntervalMs.value;
+  const clamped = clampFrameInterval(ms);
+  intervalValue.value = intervalUnit.value === 's' ? Number((clamped / 1000).toFixed(2)) : clamped;
+  persistFrameInterval(clamped);
+  restartDetectLoop();
+};
+const switchIntervalUnit = (unit: 'ms' | 's') => {
+  // 以已保存的毫秒值为准换算显示，避免单位切换时因四舍五入改变实际间隔
+  const currentMs = frameIntervalMs.value;
+  intervalUnit.value = unit;
+  intervalValue.value = unit === 's' ? Number((currentMs / 1000).toFixed(2)) : currentMs;
+};
 
 const videoRef = ref<HTMLVideoElement>();
 const overlayRef = ref<HTMLCanvasElement>();
@@ -536,7 +599,7 @@ const restartDetectLoop = () => {
   stopDetectLoop();
   if (!cameraActive.value || !autoDetect.value) return;
   detectionStartedAt = Date.now();
-  captureTimer = setInterval(() => void captureAndInfer(false), 600);
+  captureTimer = setInterval(() => void captureAndInfer(false), frameIntervalMs.value);
 };
 
 /** ======================== 配置信息 ======================== */
@@ -720,6 +783,14 @@ onBeforeUnmount(() => {
 .control-unit {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.interval-input {
+  width: 120px;
+}
+
+.interval-unit {
+  width: 82px;
 }
 
 .algorithm-bind-item {

@@ -307,14 +307,27 @@ def model_inference():
             center_dist=state.yolo.center_dist, cross_model_only=True, device=state.yolo.device,
         )
         label_names: dict[str, str] = {}
+        # 每个类别可配置独立的识别阈值（场景管理 → 类别配置 → 阈值）：
+        # 少数类被多数类高置信误报淹没时，可提高多数类阈值、降低少数类阈值来纠正。
+        label_thresholds: dict[str, float] = {}
         if allowed:
             ph = ",".join(["%s"] * len(allowed))
             for lr in query_all(f"SELECT id,name FROM yolo_target_label WHERE id IN ({ph})", tuple(allowed)):
                 label_names[str(lr["id"])] = lr.get("name") or ""
+            for cfg in query_all(
+                f"SELECT label_id,threshold FROM yolo_label_analysis_config WHERE label_id IN ({ph})",
+                tuple(allowed),
+            ):
+                if cfg.get("threshold") is not None:
+                    label_thresholds[str(cfg["label_id"])] = float(cfg["threshold"])
         result = []
         for d in detections:
             lid = str(d.label_id) if getattr(d, "label_id", None) is not None else ""
             if allowed and lid not in allowed:
+                continue
+            confidence = float(d.confidence)
+            threshold = label_thresholds.get(lid)
+            if threshold is not None and confidence < threshold:
                 continue
             model_id = getattr(d, "model_id", None) or ""
             result.append({
@@ -322,11 +335,14 @@ def model_inference():
                 "modelName": algo_names.get(str(model_id)) or getattr(d, "model_name", None) or "",
                 "labelId": lid,
                 "labelName": label_names.get(lid, "") or getattr(d, "class_name", None) or "",
+                # 模型原始类别下标/名称，便于排查“类别顺序错位”问题
+                "classIndex": int(getattr(d, "class_index", -1)),
+                "className": getattr(d, "class_name", None),
                 "centerX": round(float(d.center_x), 6),
                 "centerY": round(float(d.center_y), 6),
                 "boxWidth": round(float(d.box_width), 6),
                 "boxHeight": round(float(d.box_height), 6),
-                "confidence": round(float(d.confidence), 6),
+                "confidence": round(confidence, 6),
             })
         return ok(result)
     except Exception as exc:  # noqa: BLE001
