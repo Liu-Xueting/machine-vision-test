@@ -504,12 +504,25 @@ const handleDelete = async (row?: SceneVO) => {
     return; // 用户取消确认，不提示错误
   }
   try {
-    await delScene(ids);
+    const res: any = await delScene(ids);
+    const bound: Array<{ id: string; name: string }> = res?.data?.boundConfigs ?? [];
+    if (bound.length) {
+      // 场景被算法配置引用：不报错，弹出绑定列表让用户确认是否解绑后再删除
+      const configNames = bound.map((item) => `“${item.name || item.id}”`).join('、');
+      try {
+        await proxy?.$modal.confirm(
+          `${names}正在被算法配置 ${configNames} 使用。是否解除这些算法配置的场景绑定并删除场景？解绑后，这些算法配置需要重新选择场景才能用于识别。`
+        );
+      } catch {
+        return; // 用户取消，不做任何修改
+      }
+      await delScene(ids, true);
+    }
     proxy?.$modal.msgSuccess('删除成功');
     await getList();
     await loadSceneOptions();
   } catch (e: any) {
-    // 后端业务错误（如被算法配置引用、训练中）用弹窗明确提示
+    // 其余业务错误（如训练中）用弹窗明确提示
     proxy?.$modal.alertWarning(e?.message || '删除失败，请稍后重试');
   }
 };

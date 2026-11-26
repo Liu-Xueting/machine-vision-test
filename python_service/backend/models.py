@@ -293,6 +293,8 @@ def model_inference():
                 "weights": weights,
                 "labelIds": scene_labels or cfg_labels,
                 "name": cfg.get("name") or str(aid),
+                # 算法配置的 NMS IOU 必须传给模型，否则只会用全局默认值（0.7），重叠框会大量保留
+                "iou": float(cfg["iou"]) if cfg.get("iou") is not None else None,
                 "threshold": algo_conf[aid],
                 "imgsz": int(cfg.get("imgsz") or state.yolo.imgsz),
             })

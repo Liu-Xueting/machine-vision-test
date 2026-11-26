@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import os
+import threading
 import zipfile
 from collections import deque
 from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +92,28 @@ def _score_one(data: bytes) -> float:
     return float(_WORKER_ENGINE.score(_decode_rgb(data)))
 
 
+# 进程池按进程复用：每次检测都新建进程池，会重复启动子进程并重新加载 BRISQUE/scipy（约 2 秒/进程）。
+# 池子惰性创建、整个服务共用；子进程异常崩溃时由 _reset_pool 丢弃，下次自动重建。
+_POOL: ProcessPoolExecutor | None = None
+_POOL_LOCK = threading.Lock()
+
+
+def _get_pool() -> ProcessPoolExecutor:
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is None:
+            _POOL = ProcessPoolExecutor(max_workers=_worker_count(), initializer=_init_worker)
+        return _POOL
+
+
+def _reset_pool() -> None:
+    global _POOL
+    with _POOL_LOCK:
+        if _POOL is not None:
+            _POOL.shutdown(wait=False, cancel_futures=True)
+            _POOL = None
+
+
 def assess_quality(
     archive: Path,
     threshold: float = DEFAULT_THRESHOLD,
@@ -115,31 +139,38 @@ def assess_quality(
             score = future.result()
             if score > threshold:
                 low_quality.append({"path": rel, "score": round(score, 2), "data": data})
+        except BrokenProcessPool:
+            raise  # 进程池整体损坏需要外层重置，不能当作单张失败吞掉
         except Exception as exc:  # noqa: BLE001 - 单张失败不影响其余
             failures.append({"path": rel, "message": str(exc)})
 
     workers = _worker_count()
     # 滑动窗口：最多同时在途 workers*2 张，避免把整包图片一次性塞进内存
     window = workers * 2
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as pool, \
-            zipfile.ZipFile(archive) as zip_file:
-        pending: deque[tuple[str, bytes, Future]] = deque()
-        for info in zip_file.infolist():
-            if info.is_dir():
-                continue
-            rel = normalize_entry_name(info.filename)
-            if not is_image(rel) or rel in excluded:
-                continue
-            data = zip_file.read(info)
-            expanded += len(data)
-            if expanded > MAX_EXPANDED_BYTES:
-                raise ValueError("图片解压后总量超过 10 GB 限制")
-            total_scanned += 1
-            pending.append((rel, data, pool.submit(_score_one, data)))
-            while len(pending) >= window:
+    pool = _get_pool()
+    try:
+        with zipfile.ZipFile(archive) as zip_file:
+            pending: deque[tuple[str, bytes, Future]] = deque()
+            for info in zip_file.infolist():
+                if info.is_dir():
+                    continue
+                rel = normalize_entry_name(info.filename)
+                if not is_image(rel) or rel in excluded:
+                    continue
+                data = zip_file.read(info)
+                expanded += len(data)
+                if expanded > MAX_EXPANDED_BYTES:
+                    raise ValueError("图片解压后总量超过 10 GB 限制")
+                total_scanned += 1
+                pending.append((rel, data, pool.submit(_score_one, data)))
+                while len(pending) >= window:
+                    settle(*pending.popleft())
+            while pending:
                 settle(*pending.popleft())
-        while pending:
-            settle(*pending.popleft())
+    except BrokenProcessPool as exc:
+        # 子进程崩溃（如内存不足）：丢弃池子，下次检测自动重建
+        _reset_pool()
+        raise RuntimeError("质量检测子进程异常退出，请重试") from exc
 
     # 生成缩略图 data URL（只针对低质量图片），复用 dedup_core 的实现
     from .dedup_core import thumb_from_bytes

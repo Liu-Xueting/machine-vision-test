@@ -21,10 +21,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-import pymysql
-
 from ..common import is_image, normalize_entry_name
-from .db import default_db_config
+from .db import pooled_connection
 from .training_status import TrainingStatus
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -39,7 +37,7 @@ DEFAULTS = {
     "epochs": int(os.environ.get("YOLO_TRAINING_EPOCHS", "50")),
     "imgsz": int(os.environ.get("YOLO_TRAINING_IMGSZ", "640")),
     "freeze": int(os.environ.get("YOLO_TRAINING_FREEZE", "10")),
-    "lr0": float(os.environ.get("YOLO_TRAINING_LR0", "0.0005")),
+    "lr0": float(os.environ.get("YOLO_TRAINING_LR0", "0.001")),
     # 训练数据加载线程；GPU 训练时不要用 0，否则数据加载会成为瓶颈
     "workers": int(os.environ.get("YOLO_TRAINING_WORKERS", "4")),
     "exportOnnx": os.environ.get("YOLO_TRAINING_EXPORT_ONNX", "true").lower() in ("1", "true", "yes"),
@@ -65,7 +63,7 @@ def _resolve_training_device(requested: Any = None) -> str:
 
 # 训练类别不平衡缓解：当某类训练图片数少于最多类的 1/IMBALANCE_RATIO 时，
 # 复制该类训练图片（最多放大约 OVERSAMPLE_MAX 倍），避免少数类被多数类淹没。
-OVERSAMPLE_MAX = float(os.environ.get("YOLO_TRAIN_OVERSAMPLE_MAX", "3"))
+OVERSAMPLE_MAX = float(os.environ.get("YOLO_TRAIN_OVERSAMPLE_MAX", "1"))
 IMBALANCE_RATIO = float(os.environ.get("YOLO_TRAIN_IMBALANCE_RATIO", "2"))
 
 PROGRESS_RE = re.compile(r"TRAIN_PROGRESS:(\d+):(\d+)")
@@ -99,23 +97,18 @@ _lock = threading.Lock()
 # 独立连接（供后台线程使用，不能用 Flask g）
 # --------------------------------------------------------------------------- #
 def _db_write(sql: str, params: tuple | None = None) -> None:
-    conn = pymysql.connect(**default_db_config())
-    try:
+    # 训练状态会被频繁回写，复用进程级连接池，避免每次远程建连
+    with pooled_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params or ())
         conn.commit()
-    finally:
-        conn.close()
 
 
 def _db_one(sql: str, params: tuple | None = None) -> dict[str, Any] | None:
-    conn = pymysql.connect(**default_db_config())
-    try:
+    with pooled_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params or ())
             return cur.fetchone()
-    finally:
-        conn.close()
 
 
 def _table(kind: str) -> str:
@@ -213,10 +206,12 @@ def _prepare_training_data(dataset_ids: list[str], class_label_ids: list[str], d
                      if not i.is_dir() and is_image(normalize_entry_name(i.filename))]
         if not names:
             continue
-        annotated = [n for n in names if anns.get(n)]
-        if not annotated:
-            continue
-        names = sorted(set(annotated + [n for n in names if n not in annotated]))
+        # 无标注图片是合法的背景负样本（YOLO 空标签文件），全部保留参与训练；
+        # 之前“整个数据集都无标注则跳过”会让纯负样本数据集被静默丢弃。
+        names = sorted(set(names))
+        background = sum(1 for n in names if not anns.get(n))
+        if background:
+            print(f"[train] 数据集 {ds_id} 含 {background} 张无标注背景负样本，参与训练", flush=True)
         val_count = max(1, len(names) // 5) if len(names) >= 2 else 0
         for i, name in enumerate(names):
             seq += 1
@@ -303,13 +298,10 @@ def _prepare_training_data(dataset_ids: list[str], class_label_ids: list[str], d
 
 
 def _all(sql: str, params: tuple | None = None) -> list[dict[str, Any]]:
-    conn = pymysql.connect(**default_db_config())
-    try:
+    with pooled_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(sql, params or ())
             return list(cur.fetchall())
-    finally:
-        conn.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -323,6 +315,10 @@ def _resolve_weights(kind: str, row_id: str, checkpoint: str | None) -> str:
         if p.is_file():
             return str(p)
         raise ValueError("续训断点文件不存在")
+    # 希望从基础模型干净全量重训（不继承当前 best.pt）时设置：
+    #   YOLO_TRAIN_FORCE_BASE=1
+    if kind == "scene" and os.environ.get("YOLO_TRAIN_FORCE_BASE", "").strip().lower() in ("1", "true", "yes"):
+        return _resolve_base_weights_path()
     best = _storage_dir(kind, row_id) / "best.pt"
     if best.is_file():
         return str(best)
@@ -368,6 +364,7 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
     table = _table(kind)
     storage = _storage(kind).resolve()
     proc: subprocess.Popen | None = None
+    log_file = None
     try:
         if resume:
             # 续训保留暂停时的进度，从断点接着跑
@@ -394,6 +391,13 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
         project.mkdir(parents=True, exist_ok=True)
         with _lock:
             _run_dirs[key] = run_dir
+        # 每次训练的完整日志（含 TRAIN_HEAD_TRANSFER / TRAIN_PER_CLASS_AP），
+        # 持久化到 run 目录，便于训练结束后回看，不必翻服务控制台。
+        log_path = run_dir / "train.log"
+        try:
+            log_file = open(log_path, "w", encoding="utf-8")
+        except Exception:
+            log_file = None
         dest = project / "train-data"
         if dest.exists():
             shutil.rmtree(dest, ignore_errors=True)
@@ -419,6 +423,12 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
+        if log_file is not None:
+            log_file.write(f"# time: {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            log_file.write(f"# kind: {kind} id: {row_id} resume: {resume}\n")
+            log_file.write(f"# datasets: {dataset_ids}\n# classes: {class_label_ids}\n")
+            log_file.write(f"# command: {' '.join(cmd)}\n\n")
+            log_file.flush()
         _db_write(f"UPDATE {table} SET training_message=%s WHERE id=%s", ("YOLO 训练进行中", row_id))
         # Windows 中文系统下父进程默认用 GBK 解码子进程输出，必须显式 UTF-8，
         # 否则读取日志时会抛 UnicodeDecodeError 被误判为训练失败。
@@ -438,12 +448,23 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
         tail: list[str] = []
         for raw in proc.stdout:  # type: ignore[union-attr]
             line = ANSI_RE.sub("", raw).rstrip()
+            if log_file is not None:
+                log_file.write(line + "\n")
+                log_file.flush()
             if line and not PROGRESS_BAR_RE.search(line):
                 tail.append(line)
                 if len(tail) > 60:
                     tail.pop(0)
             if line.startswith(
-                ("TRAIN_NAMES:", "TRAIN_NAMES_FINAL:", "TRAIN_HEAD_TRANSFER:", "TRAIN_PER_CLASS_AP:", "[WARN]")
+                (
+                    "TRAIN_NAMES:",
+                    "TRAIN_NAMES_FINAL:",
+                    "TRAIN_HEAD_TRANSFER:",
+                    "TRAIN_HEAD_TRANSFER_READY:",
+                    "TRAIN_HEAD_TRANSFER_SKIP:",
+                    "TRAIN_PER_CLASS_AP:",
+                    "[WARN]",
+                )
             ):
                 # 类别顺序 / 检测头迁移 / 每类 mAP / 警告，打进服务日志便于排查
                 print(f"[train] {line}", flush=True)
@@ -497,6 +518,11 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
                     proc.kill()
                 except Exception:
                     pass
+        if log_file is not None:
+            try:
+                log_file.close()
+            except Exception:
+                pass
         with _lock:
             _processes.pop(key, None)
             _stop_flags.pop(key, False)

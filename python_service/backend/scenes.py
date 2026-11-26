@@ -232,21 +232,41 @@ def scene_update():
 
 @bp.delete("/algorithm/scene/<ids>")
 def scene_delete(ids: str):
+    """删除场景。
+
+    场景被算法配置引用时：
+    - 默认不删除，返回 200 + ``data.boundConfigs``（引用它的算法配置列表），由前端弹窗让用户确认；
+    - 带 ``unbind=1`` 时先把这些算法配置的场景绑定清空，再删除场景（同一事务）。
+    """
     if r := _require_login():
         return r
     id_list = [x for x in ids.split(",") if x.strip()]
     if not id_list:
         return fail("场景ID不能为空", 400)
+    unbind = request.args.get("unbind") == "1"
     ph = ",".join(["%s"] * len(id_list))
+    conn = get_db()
     try:
         rows = query_all(f"SELECT id,name,training_status FROM yolo_scene WHERE id IN ({ph})", tuple(id_list))
         if len(rows) != len(set(id_list)):
             return fail("部分场景不存在或无权删除", 400)
         if any(r_["training_status"] in TrainingStatus.active() for r_ in rows):
             return fail("训练中的场景不能删除", 400)
-        if query_one(f"SELECT id FROM yolo_algorithm_config WHERE scene_id IN ({ph}) LIMIT 1", tuple(id_list)):
-            return fail("场景已被算法配置引用，请先解除绑定", 400)
-        execute(f"DELETE FROM yolo_scene WHERE id IN ({ph})", tuple(id_list))
+        bound = query_all(
+            f"SELECT id,name FROM yolo_algorithm_config WHERE scene_id IN ({ph}) ORDER BY id",
+            tuple(id_list),
+        )
+        if bound and not unbind:
+            return ok({"boundConfigs": [{"id": str(b["id"]), "name": b.get("name") or ""} for b in bound]})
+        with conn.cursor() as cur:
+            if bound:
+                cur.execute(f"UPDATE yolo_algorithm_config SET scene_id=NULL WHERE scene_id IN ({ph})", tuple(id_list))
+            cur.execute(f"DELETE FROM yolo_scene WHERE id IN ({ph})", tuple(id_list))
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        return fail(str(exc), 500)
+    try:
         for row in rows:
             sid = str(row["id"])
             # 删除带场景名的新目录，以及历史纯 ID 目录

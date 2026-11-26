@@ -91,53 +91,158 @@ def _sync_model_names(model: YOLO, data_path: Path) -> None:
     print(f"TRAIN_NAMES:{json.dumps(mapping, ensure_ascii=False)}", flush=True)
 
 
-def _install_head_transfer(model: YOLO, data_path: Path) -> None:
-    """类别数增加时，保留旧类别的检测头分类权重，避免重建检测头把旧类知识清零。
+def _find_detect_head(model_or_model) -> object | None:
+    """兼容不同 ultralytics 版本定位 Detect 头。
 
-    ultralytics 在 nc 变化时会重建 Detect 头；这里在 ``on_pretrain_routine_end``
-    回调里把旧头的分类通道按索引复制到新头的前 old_nc 个通道，新增类别保持初始化值。
-    失败只告警，不影响正常训练。
+    有的版本 ``YOLO(...).model`` 直接是 ``DetectionModel``（真正的层在 ``.model``），
+    有的版本 ``.model`` 就是层序列；这里逐个候选尝试，返回带 ``cv3`` 的检测头。
     """
+    root = getattr(model_or_model, "model", model_or_model)
+    candidates = [root]
+    inner = getattr(root, "model", None)
+    if inner is not None and inner is not root:
+        candidates.append(inner)
+    for obj in candidates:
+        try:
+            head = obj[-1]
+        except Exception:
+            continue
+        if hasattr(head, "cv3"):
+            return head
+    for obj in candidates:
+        if hasattr(obj, "cv3"):
+            return obj
+    return None
+
+
+def _cls_last_convs(model_root) -> list[list]:
+    """返回检测头所有分类分支的最后一层 Conv2d（输出通道 = 类别数）。
+
+    YOLO26 等 end2end 模型同时有 ``cv3``（one2many，训练用）和 ``one2one_cv3``
+    （推理实际使用）。两者都必须迁移，否则推理仍会丢失旧类别的分类权重。
+    """
+    head = _find_detect_head(model_root)
+    if head is None:
+        return []
+    groups: list[list] = []
+    for attr in ("cv3", "one2one_cv3"):
+        seqs = getattr(head, attr, None)
+        if seqs is None:
+            continue
+        groups.append([seq[-1] for seq in seqs])
+    return groups
+
+
+def _model_names_map(model_root) -> dict[int, str]:
+    names = getattr(model_root, "names", None) or {}
+    if isinstance(names, dict):
+        return {int(key): str(value) for key, value in names.items()}
+    return {index: str(value) for index, value in enumerate(names)}
+
+
+def _class_pairs(old_map: dict[int, str], new_names: list[str]) -> list[tuple[int, int]]:
+    """按类别名建立 (新下标, 旧下标) 对应关系。
+
+    不依赖下标顺序：类别顺序变化、中间插入新类别都能正确对齐。
+    """
+    by_name: dict[str, int] = {}
+    for index, name in sorted(old_map.items()):
+        by_name.setdefault(name, index)
+    pairs: list[tuple[int, int]] = []
+    for new_index, name in enumerate(new_names):
+        old_index = by_name.get(name)
+        if old_index is not None:
+            pairs.append((new_index, old_index))
+    return pairs
+
+
+def _prepare_head_transfer_base(weights: str, data_path: Path, out_path: Path) -> Path | None:
+    """类别变化时，构建「新类别数 + 旧类别分类权重已按类别名迁移」的基础权重文件。
+
+    为什么在训练前做而不是训练回调里做：ultralytics 在 ``on_pretrain_routine_end``
+    之前就创建了 EMA，回调里改的权重进不了 EMA，最终保存的 best.pt 会丢失迁移结果。
+    这里提前把权重写好，训练起点与 EMA 都包含旧类别知识。
+
+    返回迁移后权重路径；无需迁移或失败时返回 None，此时按原方式训练（失败只告警）。
+    """
+    import copy
+
+    import torch
+    from ultralytics import YOLO
+    from ultralytics.nn.tasks import DetectionModel
+
     names = _data_names(data_path)
     if not names:
-        return
+        print("TRAIN_HEAD_TRANSFER_SKIP:reason=no_data_names", flush=True)
+        return None
     try:
-        head = model.model[-1]
-        old_nc = int(getattr(head, "nc", 0) or 0)
-        if old_nc <= 0 or len(names) <= old_nc:
-            return
-        old_layers = []
-        for seq in head.cv3:
-            layer = seq[-1]
-            old_layers.append(
-                (layer.weight.detach().clone(), None if layer.bias is None else layer.bias.detach().clone())
-            )
-    except Exception:
-        return
+        root = YOLO(weights).model
+        yaml_cfg = getattr(root, "yaml", None)
+        if not isinstance(yaml_cfg, dict):
+            print("TRAIN_HEAD_TRANSFER_SKIP:reason=no_yaml", flush=True)
+            return None
+        old_map = _model_names_map(root)
+        old_heads = _cls_last_convs(root)
+        if not old_heads:
+            print("TRAIN_HEAD_TRANSFER_SKIP:reason=head_not_found", flush=True)
+            return None
+        if old_map and [old_map[i] for i in sorted(old_map)] == names:
+            print(f"TRAIN_HEAD_TRANSFER_SKIP:reason=same_classes,nc={len(names)}", flush=True)
+            return None
 
-    def transfer(trainer) -> None:
-        try:
-            import torch
+        if old_map:
+            pairs = _class_pairs(old_map, names)
+        else:
+            # 旧权重没有类别名时只能退化为按下标对齐（旧版本行为）
+            old_nc = int(old_heads[0][0].weight.shape[0])
+            pairs = [(index, index) for index in range(min(old_nc, len(names)))]
+        if not pairs:
+            print("TRAIN_HEAD_TRANSFER_SKIP:reason=no_matching_classes", flush=True)
+            return None
 
-            new_head = trainer.model.model[-1]
-            for (old_weight, old_bias), seq in zip(old_layers, new_head.cv3):
-                layer = seq[-1]
-                n_old = int(old_weight.shape[0])
-                n_new = int(layer.weight.shape[0])
-                if n_new <= n_old or tuple(old_weight.shape[1:]) != tuple(layer.weight.shape[1:]):
-                    continue
-                with torch.no_grad():
-                    layer.weight[:n_old].copy_(old_weight)
-                    if old_bias is not None and layer.bias is not None:
-                        layer.bias[:n_old].copy_(old_bias)
-            print(f"TRAIN_HEAD_TRANSFER:old_nc={old_nc},new_nc={len(names)}", flush=True)
-        except Exception as exc:  # noqa: BLE001 - 迁移失败不阻断训练
-            print(f"[WARN] 检测头权重迁移失败：{exc}", flush=True)
+        new_model = DetectionModel(cfg=copy.deepcopy(yaml_cfg), nc=len(names), verbose=False)
+        # 与 ultralytics 默认行为一致：形状匹配的权重（主干/颈部）先加载
+        new_model.load(root, verbose=False)
+        new_heads = _cls_last_convs(new_model)
+        if len(new_heads) != len(old_heads):
+            print("TRAIN_HEAD_TRANSFER_SKIP:reason=head_layout_mismatch", flush=True)
+            return None
 
-    try:
-        model.add_callback("on_pretrain_routine_end", transfer)
-    except Exception as exc:  # noqa: BLE001 - 旧版本回调名不支持时忽略
-        print(f"[WARN] 注册检测头权重迁移回调失败：{exc}", flush=True)
+        copied = 0
+        with torch.no_grad():
+            for old_group, new_group in zip(old_heads, new_heads):
+                for old_conv, new_conv in zip(old_group, new_group):
+                    if tuple(old_conv.weight.shape[1:]) != tuple(new_conv.weight.shape[1:]):
+                        continue
+                    for new_index, old_index in pairs:
+                        if old_index >= old_conv.weight.shape[0] or new_index >= new_conv.weight.shape[0]:
+                            continue
+                        new_conv.weight[new_index].copy_(old_conv.weight[old_index])
+                        if old_conv.bias is not None and new_conv.bias is not None:
+                            new_conv.bias[new_index].copy_(old_conv.bias[old_index])
+                        copied += 1
+
+        new_names = {index: name for index, name in enumerate(names)}
+        new_model.names = dict(new_names)
+        new_model.float()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {"model": new_model, "train_args": {}, "epoch": -1, "best_fitness": None,
+             "ema": None, "optimizer": None, "updates": 0},
+            out_path,
+        )
+        mapped = [names[new_index] for new_index, _ in pairs]
+        new_only = [name for name in names if name not in set(mapped)]
+        print(
+            f"TRAIN_HEAD_TRANSFER:old_nc={len(old_map) or 'unknown'},new_nc={len(names)},"
+            f"mapped={json.dumps(mapped, ensure_ascii=False)},"
+            f"new_only={json.dumps(new_only, ensure_ascii=False)},copied_rows={copied}",
+            flush=True,
+        )
+        return out_path
+    except Exception as exc:  # noqa: BLE001 - 迁移失败不阻断训练，回退为普通训练
+        print(f"TRAIN_HEAD_TRANSFER_SKIP:reason=error,error={exc}", flush=True)
+        return None
 
 
 def resolve_best_weights(model: YOLO, project: Path, name: str) -> Path | None:
@@ -168,12 +273,19 @@ def main(argv: list[str] | None = None) -> None:
         # ultralytics 会据此恢复并从断点轮次继续到原定总轮数。
         model = YOLO(str(args.resume_from))
     else:
-        model = YOLO(args.weights)
+        # 类别变化时，先把旧类别的分类头权重按类别名迁移到新类别数的基础权重上，
+        # 再交给 ultralytics 训练（训练起点与 EMA 都包含迁移结果）。
+        init_path = args.project / args.name / "weights" / "head_transfer_init.pt"
+        transferred = _prepare_head_transfer_base(args.weights, args.data, init_path)
+        model = YOLO(str(transferred or args.weights))
+        if transferred is not None:
+            try:
+                init_path.unlink()
+            except OSError:
+                pass
         # 追加类别时旧权重只有部分类别，必须显式按本次 data.yaml 同步 names，
         # 避免旧 ckpt 的类别顺序残留导致推理时类别下标错位（如纸巾被映射成手机）。
         _sync_model_names(model, args.data)
-        # 类别数增加时迁移旧类别的检测头权重，避免重建检测头后旧类知识被清零。
-        _install_head_transfer(model, args.data)
 
     def report_progress(trainer) -> None:
         print(f"TRAIN_PROGRESS:{trainer.epoch + 1}:{trainer.epochs}", flush=True)

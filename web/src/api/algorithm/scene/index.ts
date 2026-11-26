@@ -18,7 +18,8 @@ export const addScene = (data: SceneForm) => request({ url: '/algorithm/scene', 
 export const updateScene = (data: SceneForm) => request({ url: '/algorithm/scene', method: 'put', data });
 
 /** 删除场景（逗号分隔） */
-export const delScene = (ids: Array<number | string>) => request({ url: `/algorithm/scene/${ids.join(',')}`, method: 'delete' });
+export const delScene = (ids: Array<number | string>, unbind = false) =>
+  request({ url: `/algorithm/scene/${ids.join(',')}`, method: 'delete', params: { unbind: unbind ? 1 : 0 } });
 
 /** 开始/追加训练 */
 export const startSceneTraining = (id: number | string, data: SceneTrainingForm) =>
