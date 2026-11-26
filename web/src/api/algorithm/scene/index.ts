@@ -1,6 +1,6 @@
 import request from '@/utils/request';
 import type { AxiosPromise } from 'axios';
-import type { LabelAnalysisForm, LabelAnalysisVO, SceneForm, SceneOptionVO, SceneQuery, SceneTrainingForm, SceneVO } from './types';
+import type { LabelAnalysisForm, SceneForm, SceneOptionVO, SceneQuery, SceneTrainingForm, SceneVO } from './types';
 
 /** 场景分页列表 */
 export const listScene = (query: SceneQuery): AxiosPromise<SceneVO[]> => request({ url: '/algorithm/scene/list', method: 'get', params: query });
@@ -31,8 +31,6 @@ export const stopSceneTraining = (id: number | string) => request({ url: `/algor
 /** 从暂停点继续训练 */
 export const resumeSceneTraining = (id: number | string) => request({ url: `/algorithm/scene/${id}/train/resume`, method: 'post' });
 
-/** 全部标签分析配置 */
-export const listLabelAnalysis = (): AxiosPromise<LabelAnalysisVO[]> => request({ url: '/algorithm/label-analysis/list', method: 'get' });
-
-/** 批量 upsert 标签分析配置 */
-export const batchSaveLabelAnalysis = (list: LabelAnalysisForm[]) => request({ url: '/algorithm/label-analysis/batch', method: 'put', data: list });
+/** 批量 upsert 某场景的类别配置（检测类型 / 阈值） */
+export const batchSaveLabelAnalysis = (sceneId: number | string, list: LabelAnalysisForm[]) =>
+  request({ url: '/algorithm/label-analysis/batch', method: 'put', data: { sceneId, items: list } });

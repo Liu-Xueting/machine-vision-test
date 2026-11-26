@@ -268,6 +268,8 @@ def model_inference():
         allowed: set[str] = set()
         algo_names: dict[str, str] = {}
         algo_conf: dict[str, float] = {}
+        # 算法 -> 所属场景：类别阈值按场景隔离，结果需要按检测来源的场景过滤
+        algo_scene: dict[str, str] = {}
         for aid in algo_ids:
             cfg = query_one("SELECT * FROM yolo_algorithm_config WHERE id=%s", (aid,))
             if not cfg:
@@ -289,7 +291,10 @@ def model_inference():
             if not Path(weights).is_file():
                 continue
             scene_labels = [str(x) for x in _jload(scene.get("class_label_ids"), [])]
+            algo_scene[str(aid)] = str(scene_id)
             spec = module.ModelSpec.from_config({
+                # id 用于回溯检测结果来自哪个算法（即哪个场景）
+                "id": str(aid),
                 "weights": weights,
                 "labelIds": scene_labels or cfg_labels,
                 "name": cfg.get("name") or str(aid),
@@ -311,27 +316,33 @@ def model_inference():
         label_names: dict[str, str] = {}
         # 每个类别可配置独立的识别阈值（场景管理 → 类别配置 → 阈值）：
         # 少数类被多数类高置信误报淹没时，可提高多数类阈值、降低少数类阈值来纠正。
-        label_thresholds: dict[str, float] = {}
+        # 阈值按场景隔离：key = (场景ID, 标签ID)；检测结果按来源算法所属场景取阈值
+        label_thresholds: dict[tuple[str, str], float] = {}
+        scene_ids = list(dict.fromkeys(algo_scene.values()))
         if allowed:
             ph = ",".join(["%s"] * len(allowed))
             for lr in query_all(f"SELECT id,name FROM yolo_target_label WHERE id IN ({ph})", tuple(allowed)):
                 label_names[str(lr["id"])] = lr.get("name") or ""
+        if allowed and scene_ids:
+            ph_scene = ",".join(["%s"] * len(scene_ids))
+            ph_label = ",".join(["%s"] * len(allowed))
             for cfg in query_all(
-                f"SELECT label_id,threshold FROM yolo_label_analysis_config WHERE label_id IN ({ph})",
-                tuple(allowed),
+                f"SELECT scene_id,label_id,threshold FROM yolo_label_analysis_config "
+                f"WHERE scene_id IN ({ph_scene}) AND label_id IN ({ph_label})",
+                tuple(scene_ids) + tuple(allowed),
             ):
                 if cfg.get("threshold") is not None:
-                    label_thresholds[str(cfg["label_id"])] = float(cfg["threshold"])
+                    label_thresholds[(str(cfg["scene_id"]), str(cfg["label_id"]))] = float(cfg["threshold"])
         result = []
         for d in detections:
             lid = str(d.label_id) if getattr(d, "label_id", None) is not None else ""
             if allowed and lid not in allowed:
                 continue
             confidence = float(d.confidence)
-            threshold = label_thresholds.get(lid)
+            model_id = getattr(d, "model_id", None) or ""
+            threshold = label_thresholds.get((algo_scene.get(str(model_id), ""), lid))
             if threshold is not None and confidence < threshold:
                 continue
-            model_id = getattr(d, "model_id", None) or ""
             result.append({
                 "modelId": str(model_id),
                 "modelName": algo_names.get(str(model_id)) or getattr(d, "model_name", None) or "",

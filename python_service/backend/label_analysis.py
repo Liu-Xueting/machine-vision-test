@@ -1,11 +1,13 @@
-"""标签分析配置接口（迁移自 YoloLabelAnalysisConfigController）。
+"""场景类别配置接口（检测类型 / 识别阈值），按场景隔离。
 
-按 label_id 唯一键 upsert；analysis_type / threshold 允许为空表示不限制。
+同一个标签在不同场景中可以有不同的阈值；配置只对所属场景生效。
+唯一键为 (scene_id, label_id)，见 python_service/migrations/2026-11-26_label_analysis_scene.sql。
 路径：/algorithm/label-analysis/*
 """
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from flask import Blueprint, request
@@ -25,6 +27,7 @@ def _require_login():
 def _vo(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": str(row["id"]),
+        "sceneId": str(row["scene_id"]),
         "labelId": str(row["label_id"]),
         "analysisType": row.get("analysis_type"),
         "threshold": float(row["threshold"]) if row.get("threshold") is not None else None,
@@ -32,16 +35,30 @@ def _vo(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _scene_class_ids(scene_id: str) -> list[str] | None:
+    """场景存在则返回其类别标签 ID 列表，否则返回 None。"""
+    row = query_one("SELECT class_label_ids FROM yolo_scene WHERE id=%s", (scene_id,))
+    if row is None:
+        return None
+    raw = row.get("class_label_ids")
+    try:
+        return [str(x) for x in (json.loads(raw) if raw else [])]
+    except (TypeError, ValueError):
+        return []
+
+
 @bp.get("/algorithm/label-analysis/list")
 def label_analysis_list():
     if r := _require_login():
         return r
+    scene_id = str(request.args.get("sceneId") or "").strip()
+    if not scene_id:
+        return fail("缺少 sceneId", 400)
     raw = request.args.get("labelIds", "")
     ids = [x for x in str(raw).split(",") if x.strip()]
-    # 也兼容重复参数 ?labelIds=1&labelIds=2
     ids += [x for x in request.args.getlist("labelIds") if x.strip()]
     ids = list(dict.fromkeys(ids))
-    where, params = ["tenant_id=%s"], [tenant_id()]
+    where, params = ["tenant_id=%s", "scene_id=%s"], [tenant_id(), scene_id]
     if ids:
         ph = ",".join(["%s"] * len(ids))
         where.append(f"label_id IN ({ph})")
@@ -55,9 +72,19 @@ def label_analysis_list():
 def label_analysis_batch():
     if r := _require_login():
         return r
-    items = request.get_json(silent=True)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return fail("请求体必须是 {sceneId, items} 对象", 400)
+    scene_id = str(body.get("sceneId") or "").strip()
+    items = body.get("items")
+    if not scene_id:
+        return fail("缺少 sceneId", 400)
     if not isinstance(items, list):
-        return fail("请求体必须是数组", 400)
+        return fail("items 必须是数组", 400)
+    scene_classes = _scene_class_ids(scene_id)
+    if scene_classes is None:
+        return fail("场景不存在或已删除", 400)
+
     # 同批次以 labelId 去重，后者覆盖前者
     merged: dict[str, dict[str, Any]] = {}
     for it in items:
@@ -78,12 +105,10 @@ def label_analysis_batch():
     if not merged:
         return ok()
 
-    lids = list(merged.keys())
-    ph = ",".join(["%s"] * len(lids))
-    found = query_one(f"SELECT COUNT(*) AS c FROM yolo_target_label WHERE id IN ({ph}) AND tenant_id=%s",
-                      tuple(lids + [tenant_id()]))["c"]
-    if found != len(lids):
-        return fail("部分标签不存在或无权访问", 400)
+    # 只能配置本场景已有的类别，避免把其他场景的类别写进本场景
+    outside = [lid for lid in merged if lid not in set(scene_classes)]
+    if outside:
+        return fail("以下类别不属于该场景：" + "、".join(outside), 400)
 
     conn = get_db()
     uid = (current_user() or {}).get("sub")
@@ -94,12 +119,16 @@ def label_analysis_batch():
                 at = at.strip() if isinstance(at, str) and at.strip() else None
                 thr = it.get("threshold")
                 thr = None if thr in (None, "") else float(thr)
-                existing = query_one("SELECT id FROM yolo_label_analysis_config WHERE label_id=%s", (lid,))
+                cur.execute(
+                    "SELECT id FROM yolo_label_analysis_config WHERE scene_id=%s AND label_id=%s",
+                    (scene_id, lid),
+                )
+                existing = cur.fetchone()
                 if existing is None:
                     cur.execute(
-                        "INSERT INTO yolo_label_analysis_config(id,label_id,analysis_type,threshold,tenant_id,create_by,create_time) "
-                        "VALUES(%s,%s,%s,%s,%s,%s,NOW())",
-                        (next_id(), lid, at, thr, tenant_id(), uid),
+                        "INSERT INTO yolo_label_analysis_config(id,scene_id,label_id,analysis_type,threshold,tenant_id,create_by,create_time) "
+                        "VALUES(%s,%s,%s,%s,%s,%s,%s,NOW())",
+                        (next_id(), scene_id, lid, at, thr, tenant_id(), uid),
                     )
                 else:
                     # 显式 set，允许清空为 NULL

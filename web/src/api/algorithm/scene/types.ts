@@ -81,16 +81,10 @@ export interface SceneTrainingForm {
   epochs?: number;
 }
 
-/** 标签分析配置（检测类型 + 阈值）。 */
-export interface LabelAnalysisVO {
-  id?: number | string;
-  labelId: number | string;
-  analysisType?: string;
-  threshold?: number;
-}
-
+/** 场景类别配置（检测类型 + 阈值），按场景隔离。 */
 export interface LabelAnalysisForm {
   labelId: number | string;
   analysisType?: string;
   threshold?: number;
 }
+

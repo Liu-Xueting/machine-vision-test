@@ -302,9 +302,12 @@ const analysisDialog = reactive<DialogOption>({ visible: false, title: '编辑�
 const analysisLoading = ref(false);
 const analysisSaving = ref(false);
 const analysisRows = ref<Array<{ labelId: number | string; name: string; color?: string; analysisType: string; threshold?: number }>>([]);
+// 当前编辑的场景：类别配置只属于该场景
+const analysisSceneId = ref<number | string>('');
 
 const openAnalysisDialog = async (row: SceneVO) => {
   analysisRows.value = [];
+  analysisSceneId.value = row.id;
   analysisDialog.title = `编辑类别检测配置 - ${row.name}`;
   analysisDialog.visible = true;
   analysisLoading.value = true;
@@ -328,6 +331,7 @@ const submitAnalysis = async () => {
   analysisSaving.value = true;
   try {
     await batchSaveLabelAnalysis(
+      analysisSceneId.value,
       analysisRows.value.map((row) => ({
         labelId: row.labelId,
         analysisType: row.analysisType || undefined,

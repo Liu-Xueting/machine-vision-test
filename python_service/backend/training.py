@@ -38,6 +38,9 @@ DEFAULTS = {
     "imgsz": int(os.environ.get("YOLO_TRAINING_IMGSZ", "640")),
     "freeze": int(os.environ.get("YOLO_TRAINING_FREEZE", "10")),
     "lr0": float(os.environ.get("YOLO_TRAINING_LR0", "0.001")),
+    # 优化器与 batch：lr0 只有在显式指定优化器时才生效（ultralytics 的 auto 会忽略 lr0）
+    "optimizer": os.environ.get("YOLO_TRAINING_OPTIMIZER", "AdamW"),
+    "batch": int(os.environ.get("YOLO_TRAINING_BATCH", "16")),
     # 训练数据加载线程；GPU 训练时不要用 0，否则数据加载会成为瓶颈
     "workers": int(os.environ.get("YOLO_TRAINING_WORKERS", "4")),
     "exportOnnx": os.environ.get("YOLO_TRAINING_EXPORT_ONNX", "true").lower() in ("1", "true", "yes"),
@@ -88,7 +91,9 @@ def _failure_message(returncode: int, tail: list[str]) -> str:
     return f"YOLO 训练失败：{reason}{detail}"
 
 _processes: dict[tuple[str, str], subprocess.Popen] = {}
-_stop_flags: dict[tuple[str, str], bool] = {}
+# 每次训练运行一个独立的停止事件。旧运行的收尾线程只看自己的事件，
+# 不会被后续的续训（重新设置标记）影响，避免把暂停误判为失败。
+_stop_events: dict[tuple[str, str], threading.Event] = {}
 _run_dirs: dict[tuple[str, str], Path] = {}
 _lock = threading.Lock()
 
@@ -191,6 +196,7 @@ def _prepare_training_data(dataset_ids: list[str], class_label_ids: list[str], d
     train_images_by_class: dict[int, list[tuple[Path, Path]]] = {i: [] for i in range(len(class_label_ids))}
     seq = 0
     image_count = 0
+    background_total = 0
     for ds_id in dataset_ids:
         drow = _db_one("SELECT archive_path FROM yolo_dataset WHERE id=%s", (ds_id,))
         if not drow or not drow.get("archive_path"):
@@ -210,6 +216,7 @@ def _prepare_training_data(dataset_ids: list[str], class_label_ids: list[str], d
         # 之前“整个数据集都无标注则跳过”会让纯负样本数据集被静默丢弃。
         names = sorted(set(names))
         background = sum(1 for n in names if not anns.get(n))
+        background_total += background
         if background:
             print(f"[train] 数据集 {ds_id} 含 {background} 张无标注背景负样本，参与训练", flush=True)
         val_count = max(1, len(names) // 5) if len(names) >= 2 else 0
@@ -279,6 +286,14 @@ def _prepare_training_data(dataset_ids: list[str], class_label_ids: list[str], d
                 )
     if image_count < 2:
         raise ValueError("训练数据至少需要包含 2 张已标注图片")
+    if background_total == 0:
+        # 只有目标图、没有背景负样本：模型会把相似物体也判为目标（例如单类别鼠标把手机当鼠标），
+        # 验证集也不含负样本，mAP 无法反映误检。这里明确告警，提醒补充背景数据集。
+        print(
+            "[WARN] 训练数据不含背景负样本（无标注图片）：模型可能把其他物体误判为目标，"
+            "建议增加不含任何目标的背景图数据集后重训",
+            flush=True,
+        )
     # 每个类别都必须有正样本，否则 ultralytics 训练/验证会报错或该类别学不到
     missing = [str(class_label_ids[i]) for i, count in class_samples.items() if count == 0]
     if missing:
@@ -359,7 +374,8 @@ def _resolve_base_weights_path() -> str:
 
 
 def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[str],
-         params: dict[str, Any], resume: bool, checkpoint: str | None) -> None:
+         params: dict[str, Any], resume: bool, checkpoint: str | None,
+         stop_event: threading.Event) -> None:
     key = (kind, str(row_id))
     table = _table(kind)
     storage = _storage(kind).resolve()
@@ -399,9 +415,13 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
         except Exception:
             log_file = None
         dest = project / "train-data"
+        if stop_event.is_set():
+            return  # 准备数据前已被暂停/取消，stop 端点已落库，不再启动
         if dest.exists():
             shutil.rmtree(dest, ignore_errors=True)
         _prepare_training_data(dataset_ids, class_label_ids, dest)
+        if stop_event.is_set():
+            return  # 准备数据期间被暂停：不启动训练子进程
         data_yaml = dest / "data.yaml"
         weights = _resolve_weights(kind, row_id, checkpoint)
         if not TRAIN_SCRIPT.is_file():
@@ -415,6 +435,8 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
                "--workers", str(int(params.get("workers") if params.get("workers") is not None else DEFAULTS["workers"])),
                "--freeze", str(int(params.get("freeze") if params.get("freeze") is not None else DEFAULTS["freeze"])),
                "--lr0", str(float(params.get("lr0") if params.get("lr0") is not None else DEFAULTS["lr0"])),
+               "--optimizer", str(DEFAULTS["optimizer"]),
+               "--batch", str(DEFAULTS["batch"]),
                "--project", str(project), "--name", run_name]
         if params.get("exportOnnx", DEFAULTS["exportOnnx"]):
             cmd += ["--export-imgsz", str(int(params.get("imgsz") or DEFAULTS["imgsz"])), "--opset", "12"]
@@ -429,22 +451,26 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
             log_file.write(f"# datasets: {dataset_ids}\n# classes: {class_label_ids}\n")
             log_file.write(f"# command: {' '.join(cmd)}\n\n")
             log_file.flush()
-        _db_write(f"UPDATE {table} SET training_message=%s WHERE id=%s", ("YOLO 训练进行中", row_id))
+        # 检查停止标记与启动子进程、登记进程在同一把锁内完成：stop() 要么在启动前设置标记（这里直接放弃启动），
+        # 要么在启动后能拿到进程并终止它，不会出现“已暂停却仍在训练”的窗口。
         # Windows 中文系统下父进程默认用 GBK 解码子进程输出，必须显式 UTF-8，
         # 否则读取日志时会抛 UnicodeDecodeError 被误判为训练失败。
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-            env=env,
-            cwd=str(REPO_ROOT),
-        )
         with _lock:
+            if stop_event.is_set():
+                return
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                env=env,
+                cwd=str(REPO_ROOT),
+            )
             _processes[key] = proc
+        _db_write(f"UPDATE {table} SET training_message=%s WHERE id=%s", ("YOLO 训练进行中", row_id))
         tail: list[str] = []
         for raw in proc.stdout:  # type: ignore[union-attr]
             line = ANSI_RE.sub("", raw).rstrip()
@@ -475,9 +501,10 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
                 _db_write(f"UPDATE {table} SET training_progress=%s,training_message=%s WHERE id=%s",
                           (progress, f"训练中：{epoch}/{total} epochs", row_id))
         proc.wait()
-        stopped = _stop_flags.get(key, False)
+        stopped = stop_event.is_set()
         with _lock:
-            _processes.pop(key, None)
+            if _processes.get(key) is proc:
+                _processes.pop(key, None)
         if stopped:
             return  # stop 端点已落 PAUSED
         if proc.returncode != 0:
@@ -509,7 +536,7 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
                   (TrainingStatus.FAILED.value, msg, row_id))
     finally:
         # 任何异常路径（包括日志解码、DB 失败）都要回收子进程，避免留下孤儿训练进程占 GPU。
-        if proc is not None and proc.poll() is None and not _stop_flags.get(key, False):
+        if proc is not None and proc.poll() is None and not stop_event.is_set():
             try:
                 proc.terminate()
                 proc.wait(timeout=10)
@@ -524,20 +551,24 @@ def _run(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[s
             except Exception:
                 pass
         with _lock:
-            _processes.pop(key, None)
-            _stop_flags.pop(key, False)
+            # 只清理本次运行自己的登记，避免误删后续续训登记的新进程/事件
+            if _processes.get(key) is proc:
+                _processes.pop(key, None)
+            if _stop_events.get(key) is stop_event:
+                _stop_events.pop(key, None)
 
 
 def start(kind: str, row_id: str, dataset_ids: list[str], class_label_ids: list[str],
           params: dict[str, Any], resume: bool = False, checkpoint: str | None = None) -> str | None:
     """启动训练。返回 None 表示成功，否则返回错误信息。"""
     key = (kind, str(row_id))
+    stop_event = threading.Event()
     with _lock:
         if key in _processes and _processes[key].poll() is None:
             return "该模型/场景正在训练中"
-        _stop_flags[key] = False
+        _stop_events[key] = stop_event
     t = threading.Thread(target=_run, args=(kind, str(row_id), list(dataset_ids), list(class_label_ids),
-                                            dict(params), resume, checkpoint), daemon=True,
+                                            dict(params), resume, checkpoint, stop_event), daemon=True,
                          name=f"train-{kind}-{row_id}")
     t.start()
     return None
@@ -552,7 +583,9 @@ def stop(kind: str, row_id: str) -> str | None:
     if row["training_status"] not in TrainingStatus.active():
         return "当前没有进行中的训练"
     with _lock:
-        _stop_flags[key] = True
+        stop_event = _stop_events.get(key)
+        if stop_event is not None:
+            stop_event.set()
         proc = _processes.get(key)
     if proc is not None and proc.poll() is None:
         try:

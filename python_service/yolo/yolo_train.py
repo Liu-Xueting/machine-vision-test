@@ -44,7 +44,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--name", required=True)
     parser.add_argument("--device", default="cpu", help="训练设备，默认 cpu；GPU 传 0")
     parser.add_argument("--freeze", type=int, default=0, help="冻结前 N 层，默认 0")
-    parser.add_argument("--lr0", type=float, default=None, help="初始学习率，默认由 ultralytics 决定")
+    parser.add_argument("--lr0", type=float, default=None, help="初始学习率（显式指定优化器时才生效）")
+    # 不显式指定时 ultralytics 的 optimizer=auto 会忽略 lr0，所以这里固定优化器，保证 lr0 生效
+    parser.add_argument("--optimizer", default="AdamW", help="优化器，默认 AdamW（与 lr0=0.001 匹配）")
+    parser.add_argument("--batch", type=int, default=16, help="batch size，默认 16")
+    # nbs 决定梯度累积：每 round(nbs/batch) 个 batch 才更新一次权重。默认 64 会让小数据集几乎不更新，
+    # 所以默认与 batch 相同（每个 batch 更新一次）。
+    parser.add_argument("--nbs", type=int, default=None, help="名义 batch，默认等于 --batch")
     parser.add_argument("--workers", type=int, default=0, help="DataLoader 线程数，默认 0")
     parser.add_argument("--no-export", action="store_true", help="训练成功后不导出 ONNX")
     parser.add_argument("--export-imgsz", type=int, default=None, help="ONNX 导出尺寸，默认同 --imgsz")
@@ -310,7 +316,13 @@ def main(argv: list[str] | None = None) -> None:
         train_kwargs["resume"] = True
     if args.freeze:
         train_kwargs["freeze"] = args.freeze
-    if args.lr0 is not None:
+    if args.resume_from is None:
+        # 续训沿用 ckpt 中保存的优化器与步数设置，不能改动；新训练才显式指定
+        nbs = args.nbs if args.nbs is not None else args.batch
+        train_kwargs.update(optimizer=args.optimizer, batch=args.batch, nbs=nbs)
+        if args.lr0 is not None:
+            train_kwargs["lr0"] = args.lr0
+    elif args.lr0 is not None:
         train_kwargs["lr0"] = args.lr0
     model.train(**train_kwargs)
     try:

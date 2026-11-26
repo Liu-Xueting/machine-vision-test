@@ -50,19 +50,16 @@ def _has_weights(path: str | None) -> bool:
         return False
 
 
-def _scene_labels(class_label_ids: list[str]) -> list[dict[str, Any]]:
+def _scene_labels(scene_id: Any, class_label_ids: list[str]) -> list[dict[str, Any]]:
+    """场景的类别列表；类别配置（检测类型/阈值）只读取本场景自己的记录。"""
     if not class_label_ids:
         return []
     ph = ",".join(["%s"] * len(class_label_ids))
     labels = {str(r["id"]): r for r in query_all(f"SELECT id,name,color FROM yolo_target_label WHERE id IN ({ph})", tuple(class_label_ids))}
-    configs: dict[str, dict[str, Any]] = {}
-    try:
-        configs = {str(r["label_id"]): r for r in query_all(
-            f"SELECT label_id,analysis_type,threshold FROM yolo_label_analysis_config WHERE label_id IN ({ph})",
-            tuple(class_label_ids),
-        )}
-    except Exception:
-        pass
+    configs = {str(r["label_id"]): r for r in query_all(
+        f"SELECT label_id,analysis_type,threshold FROM yolo_label_analysis_config WHERE scene_id=%s AND label_id IN ({ph})",
+        (str(scene_id), *class_label_ids),
+    )}
     result = []
     for i, lid in enumerate(class_label_ids):
         label = labels.get(str(lid))
@@ -102,7 +99,7 @@ def _vo(row: dict[str, Any], detail: bool = False) -> dict[str, Any]:
         "createTime": fmt_time(row.get("create_time")),
     }
     if detail:
-        vo["labels"] = _scene_labels(class_ids)
+        vo["labels"] = _scene_labels(row["id"], class_ids)
     return vo
 
 
@@ -138,7 +135,7 @@ def scene_options():
     vos = []
     for row in rows:
         vo = _vo(row)
-        vo["labels"] = _scene_labels(vo["classLabelIds"])
+        vo["labels"] = _scene_labels(vo["id"], vo["classLabelIds"])
         vos.append(vo)
     return ok(vos)
 

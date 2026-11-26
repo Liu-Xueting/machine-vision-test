@@ -1355,11 +1355,13 @@ const moveImage = async (direction: -1 | 1) => {
 const saveAnnotations = async (notify = true) => {
   if (!annotationDataset.value || !currentImage.value || annotationSaving.value) return;
   annotationSaving.value = true;
+  const seqAtSend = annotationEditSeq;
+  const sent = copyAnnotations(currentAnnotations.value);
   try {
     await saveYoloDatasetAnnotations(annotationDataset.value.id, {
       datasetId: annotationDataset.value.id,
       imagePath: currentImage.value.imagePath,
-      boxes: currentAnnotations.value.map(({ labelId, centerX, centerY, boxWidth, boxHeight }) => ({
+      boxes: sent.map(({ labelId, centerX, centerY, boxWidth, boxHeight }) => ({
         labelId,
         centerX,
         centerY,
@@ -1367,6 +1369,13 @@ const saveAnnotations = async (notify = true) => {
         boxHeight
       }))
     });
+    if (annotationEditSeq !== seqAtSend) {
+      // 保存期间用户又改了标注：画布保持最新内容，快照记为已保存的版本，仍显示未保存并继续自动保存
+      annotationSnapshot.value = JSON.stringify(sent);
+      annotationCounts[currentImage.value.imagePath] = sent.length;
+      scheduleAutoSave();
+      return;
+    }
     const res = await getYoloDatasetAnnotations(annotationDataset.value.id, currentImage.value.imagePath);
     if (imageAnnotator.value) setAnnotatorAnnotations(res.data);
     else currentAnnotations.value = res.data;
@@ -1406,6 +1415,8 @@ const initializeImageAnnotator = async (image: HTMLImageElement) => {
     drawingEnabled: drawingMode.value,
     drawingMode: 'click',
     theme: 'dark',
+    // 未开启时，拖动/缩放框不会触发 updateAnnotation，页面感知不到几何变化，无法保存也无法自动保存
+    autoSave: true,
     style: (annotation, state) => {
       const labelId = getAnnotationLabelId(annotation);
       const color = labelId === undefined ? '#29b6f6' : getLabelColor(labelId);
@@ -1476,6 +1487,25 @@ const syncAnnotatorAnnotations = () => {
   redoStack.value = [];
   currentAnnotations.value = nextAnnotations;
   if (currentImage.value) annotationCounts[currentImage.value.imagePath] = nextAnnotations.length;
+  annotationEditSeq += 1;
+  scheduleAutoSave();
+};
+
+/** 标注编辑序号：保存请求期间若又有修改，服务端返回不能覆盖画布上的新改动 */
+let annotationEditSeq = 0;
+const AUTO_SAVE_DELAY_MS = 1500;
+let autoSaveTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 每次编辑后延迟自动保存；连续拖动期间会不断重置计时，停止操作后才保存 */
+const scheduleAutoSave = () => {
+  if (autoSaveTimer) clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => {
+    autoSaveTimer = undefined;
+    if (annotationsDirty.value && !annotationSaving.value) {
+      // 失败时 request 拦截器已弹出错误提示，标注仍保持“有未保存的更改”，可手动重试
+      void saveAnnotations(false).catch(() => undefined);
+    }
+  }, AUTO_SAVE_DELAY_MS);
 };
 
 const mapAnnotatorAnnotations = (): YoloDatasetAnnotationVO[] => {
