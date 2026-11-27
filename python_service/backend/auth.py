@@ -195,6 +195,12 @@ def _menu() -> list[dict[str, Any]]:
                     "component": "algorithm/group/index",
                     "meta": {"title": "标签组", "icon": "tree-table"},
                 },
+                {
+                    "name": "AlgorithmVideo",
+                    "path": "video",
+                    "component": "algorithm/video/index",
+                    "meta": {"title": "视频管理", "icon": "video-camera"},
+                },
             ],
         },
         {

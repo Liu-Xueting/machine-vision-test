@@ -562,3 +562,18 @@ curl -X POST http://127.0.0.1:8080/auth/login \
 | 前端接口 404 | 代理没指向 8080 或 Python 没重启 | 检查 nginx/Vite proxy；重启 Python 服务 |
 | 训练立刻 FAILED，消息含 `codec`/`decode` | 旧代码 GBK 解码日志 | 已修复；确认离线包里 `backend/training.py` 是最新版后重启 |
 | 训练 FAILED 显示真实 YOLO 错误 | 数据/权重/CUDA 问题 | 按 `trainingMessage` 具体处理（缺权重、标注不足、显存不足等） |
+
+## 8. 视频管理（RTSP 摄像头）依赖 ffmpeg
+
+视频管理 的摄像头取流使用浏览器可播放的 HLS：由 ffmpeg 把 RTSP 重编码为 HLS（1 秒分片、强制每秒关键帧），
+前端用 hls.js 在 <video> 中播放，延迟约 2 秒。HLS 不可用时自动回退为 MJPEG 图片流。
+
+- 安装：pt install -y ffmpeg（或使用自带静态包），确认 fmpeg -version 可用
+- 自定义路径：export FFMPEG_BIN=/usr/local/bin/ffmpeg
+- 编码器：export YOLO_HLS_ENCODER=h264_nvenc（GPU 机器可显著降低 CPU 占用，默认 libx264）
+- 分片与延迟：YOLO_HLS_SEGMENT_SECONDS（默认 1）、YOLO_HLS_LIST_SIZE（默认 6）
+- 分辨率上限：YOLO_HLS_MAX_WIDTH（默认 1280）
+- 注意：推理线程与 ffmpeg 各占一路 RTSP 连接，摄像头需支持至少 2 路并发取流
+
+失败排查：首页视频区会显示 hlsError（如“未找到 ffmpeg”）。HLS 目录在 ${TMPDIR}/video-hls/<视频源ID>/，
+停止取流后自动清理。

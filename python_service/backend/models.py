@@ -257,107 +257,111 @@ def model_inference():
         image_bytes = upload.read()
         if not image_bytes:
             return fail("图片内容为空", 400)
-        from flask import current_app
         from ..common import decode_image
-        from ..engines import import_yolo_onnx
-        state = current_app.extensions["algorithm_service"]
-        frame = decode_image(image_bytes)
-        module = import_yolo_onnx(state.yolo.directory)
-
-        specs: list[Any] = []
-        allowed: set[str] = set()
-        algo_names: dict[str, str] = {}
-        algo_conf: dict[str, float] = {}
-        # 算法 -> 所属场景：类别阈值按场景隔离，结果需要按检测来源的场景过滤
-        algo_scene: dict[str, str] = {}
-        for aid in algo_ids:
-            cfg = query_one("SELECT * FROM yolo_algorithm_config WHERE id=%s", (aid,))
-            if not cfg:
-                continue
-            algo_names[aid] = cfg.get("name") or ""
-            algo_conf[aid] = float(cfg.get("confidence") or 0.25)
-            cfg_labels = [str(x) for x in _jload(cfg.get("label_ids"), [])]
-            allowed.update(cfg_labels)
-            scene_id = cfg.get("scene_id")
-            scene = query_one("SELECT * FROM yolo_scene WHERE id=%s", (scene_id,)) if scene_id else None
-            if not scene:
-                continue
-            weights = scene.get("weights_path")
-            if not weights:
-                weights = str(training.SCENES_DIR / str(scene_id) / "best.pt")
-            from pathlib import Path
-            if not Path(weights).is_absolute():
-                weights = str(training.SCENES_DIR / weights)
-            if not Path(weights).is_file():
-                continue
-            scene_labels = [str(x) for x in _jload(scene.get("class_label_ids"), [])]
-            algo_scene[str(aid)] = str(scene_id)
-            spec = module.ModelSpec.from_config({
-                # id 用于回溯检测结果来自哪个算法（即哪个场景）
-                "id": str(aid),
-                "weights": weights,
-                "labelIds": scene_labels or cfg_labels,
-                "name": cfg.get("name") or str(aid),
-                # 算法配置的 NMS IOU 必须传给模型，否则只会用全局默认值（0.7），重叠框会大量保留
-                "iou": float(cfg["iou"]) if cfg.get("iou") is not None else None,
-                "threshold": algo_conf[aid],
-                "imgsz": int(cfg.get("imgsz") or state.yolo.imgsz),
-            })
-            specs.append(spec)
-        if not specs:
-            return ok([])
-        detections = module.infer_frame(
-            frame, specs,
-            confidence=min(algo_conf.values()) if algo_conf else state.yolo.confidence,
-            iou=state.yolo.iou, imgsz=state.yolo.imgsz, overlap=state.yolo.overlap,
-            active_label_ids=list(allowed) or None,
-            center_dist=state.yolo.center_dist, cross_model_only=True, device=state.yolo.device,
-        )
-        label_names: dict[str, str] = {}
-        # 每个类别可配置独立的识别阈值（场景管理 → 类别配置 → 阈值）：
-        # 少数类被多数类高置信误报淹没时，可提高多数类阈值、降低少数类阈值来纠正。
-        # 阈值按场景隔离：key = (场景ID, 标签ID)；检测结果按来源算法所属场景取阈值
-        label_thresholds: dict[tuple[str, str], float] = {}
-        scene_ids = list(dict.fromkeys(algo_scene.values()))
-        if allowed:
-            ph = ",".join(["%s"] * len(allowed))
-            for lr in query_all(f"SELECT id,name FROM yolo_target_label WHERE id IN ({ph})", tuple(allowed)):
-                label_names[str(lr["id"])] = lr.get("name") or ""
-        if allowed and scene_ids:
-            ph_scene = ",".join(["%s"] * len(scene_ids))
-            ph_label = ",".join(["%s"] * len(allowed))
-            for cfg in query_all(
-                f"SELECT scene_id,label_id,threshold FROM yolo_label_analysis_config "
-                f"WHERE scene_id IN ({ph_scene}) AND label_id IN ({ph_label})",
-                tuple(scene_ids) + tuple(allowed),
-            ):
-                if cfg.get("threshold") is not None:
-                    label_thresholds[(str(cfg["scene_id"]), str(cfg["label_id"]))] = float(cfg["threshold"])
-        result = []
-        for d in detections:
-            lid = str(d.label_id) if getattr(d, "label_id", None) is not None else ""
-            if allowed and lid not in allowed:
-                continue
-            confidence = float(d.confidence)
-            model_id = getattr(d, "model_id", None) or ""
-            threshold = label_thresholds.get((algo_scene.get(str(model_id), ""), lid))
-            if threshold is not None and confidence < threshold:
-                continue
-            result.append({
-                "modelId": str(model_id),
-                "modelName": algo_names.get(str(model_id)) or getattr(d, "model_name", None) or "",
-                "labelId": lid,
-                "labelName": label_names.get(lid, "") or getattr(d, "class_name", None) or "",
-                # 模型原始类别下标/名称，便于排查“类别顺序错位”问题
-                "classIndex": int(getattr(d, "class_index", -1)),
-                "className": getattr(d, "class_name", None),
-                "centerX": round(float(d.center_x), 6),
-                "centerY": round(float(d.center_y), 6),
-                "boxWidth": round(float(d.box_width), 6),
-                "boxHeight": round(float(d.box_height), 6),
-                "confidence": round(confidence, 6),
-            })
-        return ok(result)
+        return ok(run_inference(algo_ids, decode_image(image_bytes)))
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
         return fail(f"推理失败：{exc}", 500)
+
+
+def run_inference(algo_ids: list[str], frame: Any) -> list[dict[str, Any]]:
+    """多算法推理：HTTP 接口与视频取流共用。返回按类别阈值过滤后的结果；失败直接抛异常。"""
+    from flask import current_app
+    from ..engines import import_yolo_onnx
+    state = current_app.extensions["algorithm_service"]
+    module = import_yolo_onnx(state.yolo.directory)
+
+    specs: list[Any] = []
+    allowed: set[str] = set()
+    algo_names: dict[str, str] = {}
+    algo_conf: dict[str, float] = {}
+    # 算法 -> 所属场景：类别阈值按场景隔离，结果需要按检测来源的场景过滤
+    algo_scene: dict[str, str] = {}
+    for aid in algo_ids:
+        cfg = query_one("SELECT * FROM yolo_algorithm_config WHERE id=%s", (aid,))
+        if not cfg:
+            continue
+        algo_names[aid] = cfg.get("name") or ""
+        algo_conf[aid] = float(cfg.get("confidence") or 0.25)
+        cfg_labels = [str(x) for x in _jload(cfg.get("label_ids"), [])]
+        allowed.update(cfg_labels)
+        scene_id = cfg.get("scene_id")
+        scene = query_one("SELECT * FROM yolo_scene WHERE id=%s", (scene_id,)) if scene_id else None
+        if not scene:
+            continue
+        weights = scene.get("weights_path")
+        if not weights:
+            weights = str(training.SCENES_DIR / str(scene_id) / "best.pt")
+        from pathlib import Path
+        if not Path(weights).is_absolute():
+            weights = str(training.SCENES_DIR / weights)
+        if not Path(weights).is_file():
+            continue
+        scene_labels = [str(x) for x in _jload(scene.get("class_label_ids"), [])]
+        algo_scene[str(aid)] = str(scene_id)
+        spec = module.ModelSpec.from_config({
+            # id 用于回溯检测结果来自哪个算法（即哪个场景）
+            "id": str(aid),
+            "weights": weights,
+            "labelIds": scene_labels or cfg_labels,
+            "name": cfg.get("name") or str(aid),
+            # 算法配置的 NMS IOU 必须传给模型，否则只会用全局默认值（0.7），重叠框会大量保留
+            "iou": float(cfg["iou"]) if cfg.get("iou") is not None else None,
+            "threshold": algo_conf[aid],
+            "imgsz": int(cfg.get("imgsz") or state.yolo.imgsz),
+        })
+        specs.append(spec)
+    if not specs:
+        return []
+    detections = module.infer_frame(
+        frame, specs,
+        confidence=min(algo_conf.values()) if algo_conf else state.yolo.confidence,
+        iou=state.yolo.iou, imgsz=state.yolo.imgsz, overlap=state.yolo.overlap,
+        active_label_ids=list(allowed) or None,
+        center_dist=state.yolo.center_dist, cross_model_only=True, device=state.yolo.device,
+    )
+    label_names: dict[str, str] = {}
+    # 每个类别可配置独立的识别阈值（场景管理 → 类别配置 → 阈值）：
+    # 少数类被多数类高置信误报淹没时，可提高多数类阈值、降低少数类阈值来纠正。
+    # 阈值按场景隔离：key = (场景ID, 标签ID)；检测结果按来源算法所属场景取阈值
+    label_thresholds: dict[tuple[str, str], float] = {}
+    scene_ids = list(dict.fromkeys(algo_scene.values()))
+    if allowed:
+        ph = ",".join(["%s"] * len(allowed))
+        for lr in query_all(f"SELECT id,name FROM yolo_target_label WHERE id IN ({ph})", tuple(allowed)):
+            label_names[str(lr["id"])] = lr.get("name") or ""
+    if allowed and scene_ids:
+        ph_scene = ",".join(["%s"] * len(scene_ids))
+        ph_label = ",".join(["%s"] * len(allowed))
+        for cfg in query_all(
+            f"SELECT scene_id,label_id,threshold FROM yolo_label_analysis_config "
+            f"WHERE scene_id IN ({ph_scene}) AND label_id IN ({ph_label})",
+            tuple(scene_ids) + tuple(allowed),
+        ):
+            if cfg.get("threshold") is not None:
+                label_thresholds[(str(cfg["scene_id"]), str(cfg["label_id"]))] = float(cfg["threshold"])
+    result = []
+    for d in detections:
+        lid = str(d.label_id) if getattr(d, "label_id", None) is not None else ""
+        if allowed and lid not in allowed:
+            continue
+        confidence = float(d.confidence)
+        model_id = getattr(d, "model_id", None) or ""
+        threshold = label_thresholds.get((algo_scene.get(str(model_id), ""), lid))
+        if threshold is not None and confidence < threshold:
+            continue
+        result.append({
+            "modelId": str(model_id),
+            "modelName": algo_names.get(str(model_id)) or getattr(d, "model_name", None) or "",
+            "labelId": lid,
+            "labelName": label_names.get(lid, "") or getattr(d, "class_name", None) or "",
+            # 模型原始类别下标/名称，便于排查“类别顺序错位”问题
+            "classIndex": int(getattr(d, "class_index", -1)),
+            "className": getattr(d, "class_name", None),
+            "centerX": round(float(d.center_x), 6),
+            "centerY": round(float(d.center_y), 6),
+            "boxWidth": round(float(d.box_width), 6),
+            "boxHeight": round(float(d.box_height), 6),
+            "confidence": round(confidence, 6),
+        })
+    return result
