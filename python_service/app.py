@@ -46,6 +46,7 @@ from .backend.datasets import bp as backend_datasets_bp
 from .backend.models import bp as backend_models_bp
 from .backend.scenes import bp as backend_scenes_bp
 from .backend.video import bp as backend_video_bp
+from .backend.detection import bp as backend_detection_bp
 from .common import MAX_UPLOAD_BYTES
 from .dedup_routes import bp as dedup_bp
 from .engines import (
@@ -147,6 +148,7 @@ def create_app(state: ServiceState, legacy_aliases: bool = True) -> Flask:
     app.register_blueprint(backend_models_bp)
     app.register_blueprint(backend_scenes_bp)
     app.register_blueprint(backend_video_bp)
+    app.register_blueprint(backend_detection_bp)
 
     if legacy_aliases:
         for rule, endpoint, methods in LEGACY_ALIASES:

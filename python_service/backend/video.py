@@ -15,7 +15,6 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-import cv2
 import numpy as np
 from flask import Blueprint, Response, current_app, request, send_file
 
@@ -24,6 +23,7 @@ from .common import fmt_time, like, next_id, page_args, tenant_id
 from .db import execute, get_db, query_all, query_one
 from .models import run_inference
 from .response import fail, ok, page
+from . import detection
 from . import video_hls
 
 bp = Blueprint("backend_video", __name__)
@@ -86,15 +86,26 @@ class VideoWorker:
     - 推理线程：每隔 interval 取一帧做多算法推理，结果与该帧的显示图一起发布。
     """
 
-    def __init__(self, app, source_id: str, url: str, interval_ms: int, algo_ids: list[str]) -> None:
+    def __init__(self, app, source_id: str, url: str, interval_ms: int, algo_ids: list[str],
+                 hls=None, tenant: str = "000000", source_name: str = "") -> None:
         self._app = app
         self._source_id = source_id
         self._url = url
+        self._hls = hls  # 有值时复用 ffmpeg 的帧（单路 RTSP）；为 None 时自己用 OpenCV 取流
+        self._tenant = tenant
+        self._source_name = source_name
+        # 命中目标时写入检测历史的节流：默认 5 秒最多一条，避免 10fps 推理写爆数据库/磁盘
+        self._save_interval = float(os.environ.get("YOLO_DETECT_SAVE_INTERVAL_SECONDS", "5"))
+        self._last_save = 0.0
         self._interval = max(MIN_INTERVAL_MS, interval_ms) / 1000.0
         self._algo_ids = algo_ids
+        # 启动配置指纹：用于判断重复启动是否可以直接复用
+        self.key = (url, int(interval_ms), tuple(sorted(str(x) for x in algo_ids)))
         self._stop = threading.Event()
         self._frame_lock = threading.Lock()
         self._latest: np.ndarray | None = None
+        # 复用 ffmpeg 帧时直接缓存原始 JPEG 供显示，省一次编码
+        self._last_jpeg: bytes | None = None
         # 每采集一帧递增，用于判断画面是否有新内容，避免重复编码同一帧
         self._frame_seq = 0
         self._frame_cond = threading.Condition(self._frame_lock)
@@ -124,6 +135,10 @@ class VideoWorker:
         with self._frame_cond:
             self._frame_cond.notify_all()
 
+    @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
+
     def snapshot(self) -> dict[str, Any]:
         with self._state_lock:
             return dict(self._state)
@@ -133,6 +148,11 @@ class VideoWorker:
             self._state["error"] = message
 
     def _capture_loop(self) -> None:
+        if self._hls is not None:
+            self._capture_from_hls()
+            return
+        import cv2
+
         cap = None
         ok_streak = 0
         while not self._stop.is_set():
@@ -174,6 +194,30 @@ class VideoWorker:
         if cap is not None:
             cap.release()
 
+    def _capture_from_hls(self) -> None:
+        """复用 ffmpeg 输出的 JPEG 帧：只占用一路 RTSP，避免双路取流导致丢包与解码错误。"""
+        import cv2
+
+        last_seq = -1
+        ok_streak = 0
+        while not self._stop.is_set():
+            seq, jpeg = self._hls.wait_jpeg(last_seq, timeout=1.0)
+            if jpeg is None or seq == last_seq:
+                continue
+            last_seq = seq
+            frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                continue
+            with self._frame_cond:
+                self._latest = frame
+                self._frame_seq += 1
+                # 直接把抓到的那一帧 JPEG 交给显示，避免重复编码
+                self._last_jpeg = jpeg
+                self._frame_cond.notify_all()
+            ok_streak += 1
+            if ok_streak == STREAM_RECOVER_FRAMES and self._state.get("error"):
+                self._set_error(None)
+
     def _connect_watchdog(self) -> None:
         """启动后若迟迟收不到画面，给出明确原因，避免界面空白且无提示。"""
         if self._stop.wait(CONNECT_WATCHDOG_SECONDS):
@@ -201,10 +245,11 @@ class VideoWorker:
                     break
                 seq = self._frame_seq
                 frame = self._latest
+                cached_jpeg = self._last_jpeg
             if frame is None or seq == last_seq:
                 continue
             last_seq = seq
-            jpeg = _encode_display_jpeg(frame)
+            jpeg = cached_jpeg or _encode_display_jpeg(frame)
             if jpeg is None:
                 continue
             yield (
@@ -238,10 +283,31 @@ class VideoWorker:
                     updatedAt=time.strftime("%Y-%m-%d %H:%M:%S"),
                     inferCount=self._state["inferCount"] + 1,
                 )
+            # 命中目标时保存这一帧与目标信息（节流，避免每条推理都落库）
+            if detections:
+                now = time.monotonic()
+                if now - self._last_save >= self._save_interval:
+                    self._last_save = now
+                    jpeg = None
+                    with self._frame_lock:
+                        jpeg = self._last_jpeg
+                    if jpeg is None:
+                        jpeg = _encode_display_jpeg(frame)
+                    if jpeg:
+                        try:
+                            with self._app.app_context():
+                                detection.save_record(
+                                    self._tenant, self._source_id, self._source_name, jpeg,
+                                    int(width), int(height), detections, self._algo_ids,
+                                )
+                        except Exception:  # noqa: BLE001 - 记录失败不影响取流
+                            traceback.print_exc()
 
 
 def _encode_display_jpeg(frame: np.ndarray) -> bytes | None:
     """显示用 JPEG 字节（超宽时缩小；检测框使用归一化坐标，缩放不影响叠加位置）。"""
+    import cv2
+
     height, width = frame.shape[:2]
     if width > DISPLAY_MAX_WIDTH:
         scale = DISPLAY_MAX_WIDTH / width
@@ -255,14 +321,21 @@ _HLS: dict[str, video_hls.HlsProcess] = {}
 _WORKERS_LOCK = threading.Lock()
 
 
-def _start_worker(app, source: dict[str, Any], algo_ids: list[str]) -> None:
+def _start_worker(app, source: dict[str, Any], algo_ids: list[str]) -> bool:
+    """启动取流任务。配置完全相同且仍在运行时直接复用（幂等），返回 False 表示复用了已有任务。"""
     source_id = str(source["id"])
-    worker = VideoWorker(app, source_id, _stream_url(source), int(source["frame_interval_ms"]), algo_ids)
-    # HLS 负责浏览器端流畅播放；推理线程用 OpenCV 单独取流（摄像头通常允许多路连接）
-    hls = video_hls.HlsProcess(source_id, _stream_url(source))
+    # 展示与推理共用 ffmpeg 的帧：摄像头只建立一路 RTSP 会话（同时开两路会丢包、解码错误）。
+    # 没有 ffmpeg 时退回 OpenCV 单路取流（此时没有 HLS，只能用图片流）。
+    hls = video_hls.HlsProcess(source_id, _stream_url(source)) if video_hls.resolve_ffmpeg() else None
+    worker = VideoWorker(app, source_id, _stream_url(source), int(source["frame_interval_ms"]), algo_ids,
+                         hls=hls, tenant=str(source.get("tenant_id") or "000000"),
+                         source_name=str(source.get("name") or ""))
     with _WORKERS_LOCK:
-        previous = _WORKERS.pop(source_id, None)
+        existing = _WORKERS.get(source_id)
+        if existing is not None and existing.key == worker.key and not existing.stopping:
+            return False
         previous_hls = _HLS.pop(source_id, None)
+        previous = _WORKERS.pop(source_id, None)
         _WORKERS[source_id] = worker
         _HLS[source_id] = hls
     if previous is not None:
@@ -271,6 +344,7 @@ def _start_worker(app, source: dict[str, Any], algo_ids: list[str]) -> None:
         previous_hls.stop()
     worker.start()
     hls.start()
+    return True
 
 
 def _stop_worker(source_id: str) -> bool:
@@ -467,8 +541,15 @@ def video_start(video_id: str):
 def video_stop(video_id: str):
     if r := _require_login():
         return r
-    _stop_worker(video_id)
-    return ok()
+    # 记录调用来源，便于确认是页面卸载、按钮还是其他页面触发的停止
+    reason = request.headers.get("X-Stop-Reason", "")
+    print(
+        f"[video] stop video_id={video_id} reason={reason or '未标记'} "
+        f"ua={request.headers.get('User-Agent', '')[:60]} ref={request.headers.get('Referer', '')}",
+        flush=True,
+    )
+    stopped = _stop_worker(video_id)
+    return ok({"stopped": stopped})
 
 
 @bp.get("/algorithm/video/<video_id>/state")

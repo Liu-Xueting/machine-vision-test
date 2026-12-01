@@ -201,6 +201,12 @@ def _menu() -> list[dict[str, Any]]:
                     "component": "algorithm/video/index",
                     "meta": {"title": "视频管理", "icon": "video-camera"},
                 },
+                {
+                    "name": "AlgorithmDetection",
+                    "path": "detection",
+                    "component": "algorithm/detection/index",
+                    "meta": {"title": "检测历史", "icon": "list"},
+                },
             ],
         },
         {

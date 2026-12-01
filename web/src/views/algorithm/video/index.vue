@@ -3,10 +3,10 @@
     <div class="search-panel">
       <el-form v-show="showSearch" ref="queryFormRef" :model="queryParams" inline>
         <el-form-item label="视频源名称" prop="name">
-          <el-input v-model="queryParams.name" clearable placeholder="请输入视频源名称" @keyup.enter="handleQuery" />
+          <el-input v-model="queryParams.name" clearable placeholder="请输入视频源名称" class="search-input" @keyup.enter="handleQuery" />
         </el-form-item>
         <el-form-item label="状态" prop="status">
-          <el-select v-model="queryParams.status" clearable placeholder="全部状态">
+          <el-select v-model="queryParams.status" clearable placeholder="全部状态" class="search-select">
             <el-option label="正常" value="0" />
             <el-option label="停用" value="1" />
           </el-select>
@@ -249,6 +249,48 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.search-panel,
+.table-panel {
+  background: var(--el-bg-color);
+  border-radius: 8px;
+}
+
+.search-panel {
+  margin-bottom: 14px;
+  padding: 18px 18px 0;
+}
+
+/* 搜索区：统一控件宽度与间距，避免各输入框、按钮宽度不一导致错位 */
+.search-panel :deep(.el-form-item) {
+  margin-right: 18px;
+  margin-bottom: 18px;
+}
+
+.search-input {
+  width: 200px;
+}
+
+.search-select {
+  width: 160px;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px;
+}
+
+.toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.full-width {
+  width: 100%;
+}
+
 .local-hint {
   margin-bottom: 18px;
 }

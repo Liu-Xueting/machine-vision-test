@@ -65,17 +65,26 @@
         <section class="preview-panel">
           <div class="camera-stage" :class="{ 'is-active': cameraActive }">
             <video v-show="!isRtspSource" ref="videoRef" class="camera-video" autoplay muted playsinline @loadedmetadata="handleVideoMeta" />
-            <!-- 摄像头取流：HLS 播放器；HLS 不可用时回退为 MJPEG 图片流 -->
-            <video v-if="isRtspSource && useHls" ref="rtspVideoRef" class="camera-video" autoplay muted playsinline />
-            <img
-              v-else-if="isRtspSource && cameraActive"
-              ref="imageRef"
-              class="camera-video"
-              :src="streamUrl"
-              alt="实时视频"
-              @load="drawOverlay"
-              @error="handleStreamError"
-            />
+            <!-- 摄像头取流：图片流常驻打底，HLS 播放器叠加在上层；切换时不再改变布局，避免闪烁 -->
+            <template v-if="isRtspSource">
+              <img
+                v-if="cameraActive"
+                ref="imageRef"
+                class="camera-video"
+                :src="streamUrl"
+                alt="实时视频"
+                @load="drawOverlay"
+                @error="handleStreamError"
+              />
+              <video
+                v-show="cameraActive && useHls && !hlsFailed"
+                ref="rtspVideoRef"
+                class="camera-video camera-video-overlay"
+                autoplay
+                muted
+                playsinline
+              />
+            </template>
             <!-- 检测框由 canvas 叠加在实时画面上，结果随推理更新 -->
             <canvas ref="overlayRef" class="camera-overlay" />
             <div v-if="!cameraActive" class="camera-placeholder">
@@ -103,7 +112,7 @@
             >
               {{ isRtspSource ? '开始取流' : '开启摄像头' }}
             </el-button>
-            <el-button v-else type="danger" icon="SwitchButton" @click="stopCamera">{{ isRtspSource ? '停止取流' : '关闭摄像头' }}</el-button>
+            <el-button v-else type="danger" icon="SwitchButton" @click="handleStopButton">{{ isRtspSource ? '停止取流' : '关闭摄像头' }}</el-button>
             <el-button v-if="!isRtspSource" icon="Camera" :disabled="!cameraActive || detectionBusy" @click="captureAndInfer(true)">单帧检测</el-button>
             <div v-if="!isRtspSource" class="control-item">
               <span class="control-label">自动检测</span>
@@ -135,13 +144,15 @@
 
           <el-alert v-if="cameraError" class="camera-error" type="error" show-icon :closable="false" :title="cameraError" />
           <p class="camera-hint">
-            采集分辨率：{{ frameSize || '—' }} · 提交尺寸上限宽 {{ maxCaptureWidth }}px · 抽帧间隔 {{ frameIntervalMs }}ms（约
+            采集分辨率：{{ frameSize || '—' }}<span v-if="lowResolution">（当前码流分辨率较低，建议在「视频管理」改用主码流）</span>
+            · 提交尺寸上限宽 {{ maxCaptureWidth }}px · 抽帧间隔 {{ frameIntervalMs }}ms（约
             {{ estimatedFps }} fps）· 检测框坐标为归一化结果，按画面比例绘制
           </p>
-          <p v-if="isRtspSource && cameraActive" class="camera-hint">
+          <p v-if="isRtspSource && cameraActive" class="camera-hint stream-status">
             画面：{{ useHls ? 'HLS 播放中' : hlsFailed ? '图片流（HLS 不可用）' : 'HLS 连接中…' }}
             <span v-if="hlsHint">· {{ hlsHint }}</span>
             <span v-else-if="!frameSize">· 正在等待服务端画面…</span>
+            <span v-if="hlsEncoder">· 编码 {{ hlsEncoder }}</span>
           </p>
         </section>
 
@@ -244,6 +255,12 @@ const selectedVideo = computed(() => videoSourceOptions.value.find((item) => Str
 const isRtspSource = computed(() => selectedVideo.value?.sourceType === 'rtsp');
 const frameIntervalMs = computed(() => selectedVideo.value?.frameIntervalMs ?? DEFAULT_FRAME_INTERVAL_MS);
 const estimatedFps = computed(() => (frameIntervalMs.value > 0 ? Number((1000 / frameIntervalMs.value).toFixed(1)) : 0));
+/** 当前画面宽度低于该值时提示改用主码流（子码流常见 640×360，放大会明显发糊） */
+const lowResolution = computed(() => {
+  const width = Number((frameSize.value.split('×')[0] || '0').trim());
+  return Boolean(width) && width < 900;
+});
+
 const streamLabel = (item: VideoSourceVO) => {
   if (item.sourceType === 'local') return '本地摄像头';
   return item.streamType === 'sub' ? '摄像头·子码流' : '摄像头·主码流';
@@ -257,10 +274,14 @@ const streamUrl = ref('');
 const rtspVideoRef = ref<HTMLVideoElement>();
 const useHls = ref(false);
 const hlsFailed = ref(false);
+/** 播放模式：摄像头取流固定使用 HLS（<video>），图片流仅作为加载中/失败时的兜底画面 */
+
 /** 正在服务端取流的视频源 ID（与下拉选中项解耦，避免选中变化导致播放器地址变空） */
 const runningVideoId = ref('');
 /** HLS 瞬时状态提示（重连中/未安装 ffmpeg 等） */
 const hlsHint = ref('');
+/** 服务端实际使用的视频编码器（h264_nvenc 或回退后的 libx264） */
+const hlsEncoder = ref('');
 const hlsUrl = computed(() => {
   if (!runningVideoId.value) return '';
   const base = import.meta.env.VITE_APP_BASE_API;
@@ -502,7 +523,9 @@ const startCamera = async () => {
   }
 };
 
-const stopCamera = () => {
+const stopCamera = (reason = 'code') => {
+  // 排查用：每次停止都记录原因，便于确认是哪条路径触发了服务端 stop
+  console.info(`[video] stop reason=${reason}`);
   sessionToken += 1;
   stopDetectLoop();
   if (mediaStream) {
@@ -519,56 +542,104 @@ const stopCamera = () => {
   frameSize.value = '';
   detections.value = [];
   clearOverlay();
-  stopServerSource();
+  stopServerSource(reason);
 };
 
 /** ======================== 服务端取流（rtsp 视频源） ======================== */
 
+const HLS_MAX_RETRIES = 20;
+const HLS_RETRY_MS = 2000;
+let hlsRetries = 0;
+let hlsRetryTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** 销毁当前 hls.js 实例与重试计时器（不改动 <video> 元素，避免布局闪动） */
 const destroyHls = () => {
+  if (hlsRetryTimer) {
+    clearTimeout(hlsRetryTimer);
+    hlsRetryTimer = undefined;
+  }
   if (hlsPlayer) {
     hlsPlayer.destroy();
     hlsPlayer = null;
   }
+};
+
+/** 重置播放状态（开始/停止/切换视频源时调用） */
+const resetHlsState = () => {
+  destroyHls();
+  hlsRetries = 0;
+  hlsFailed.value = false;
   useHls.value = false;
 };
 
-/** 播放服务端生成的 HLS：Safari 原生支持，其他浏览器用 hls.js；失败则回退 MJPEG */
+/** HLS 致命错误（如服务端 ffmpeg 重启导致分片序号变化）：自动重建播放器，多次失败后才回退图片流 */
+const scheduleHlsRetry = () => {
+  hlsRetries += 1;
+  if (hlsRetries > HLS_MAX_RETRIES) {
+    destroyHls();
+    hlsFailed.value = true;
+    useHls.value = false;
+    hlsHint.value = 'HLS 多次重连失败，已回退为图片流';
+    return;
+  }
+  hlsHint.value = `视频流重连中（第 ${hlsRetries} 次）…`;
+  hlsRetryTimer = setTimeout(() => {
+    hlsRetryTimer = undefined;
+    void startHlsPlayback();
+  }, HLS_RETRY_MS);
+};
+
+/** 播放服务端生成的 HLS：Safari 原生支持，其他浏览器用 hls.js；失败则自动重连，多次失败才回退图片流 */
 const startHlsPlayback = async () => {
-  if (!isRtspSource.value || hlsPlayer || hlsFailed.value || !hlsUrl.value) return;
+  if (!isRtspSource.value || hlsPlayer || hlsRetryTimer || hlsFailed.value || !hlsUrl.value) return;
   useHls.value = true;
   await nextTick();
   const video = rtspVideoRef.value;
-  if (!video) {
-    useHls.value = false;
-    return;
-  }
+  if (!video) return; // <video> 常驻挂载，理论上不会为空；为空则等待下一次轮询
   if (video.canPlayType('application/vnd.apple.mpegurl')) {
     video.src = hlsUrl.value;
     void video.play().catch(() => undefined);
     return;
   }
   if (!Hls.isSupported()) {
-    useHls.value = false;
     hlsFailed.value = true;
+    useHls.value = false;
     cameraError.value = '当前浏览器不支持 HLS 播放，已回退为图片流';
     return;
   }
   const player = new Hls({
-    // 直播延迟约 2 秒（2 个分片），缓冲小以保证追帧及时
+    // 直播：延迟与流畅折中。固定码率（单一清晰度）避免 ABR 切换造成卡顿
+    lowLatencyMode: false,
     liveSyncDurationCount: 2,
+    liveMaxLatencyDurationCount: 6,
     maxBufferLength: 4,
-    backBufferLength: 6,
+    maxMaxBufferLength: 8,
+    backBufferLength: 10,
     manifestLoadingMaxRetry: 3,
-    fragLoadingMaxRetry: 3
+    fragLoadingMaxRetry: 3,
+    nudgeOffset: 0.2,
+    nudgeMaxRetry: 10,
+    abrEwmaDefaultEstimate: 3_000_000,
+    capLevelToPlayerSize: false
+  });
+  player.on(Hls.Events.MANIFEST_PARSED, () => {
+    // 只有一个清晰度，直接锁定，避免自动降码率导致画面变糊/抖动
+    player.currentLevel = 0;
+    player.loadLevel = 0;
   });
   hlsPlayer = player;
   player.on(Hls.Events.ERROR, (_event, data) => {
-    if (!data.fatal) return;
-    hlsFailed.value = true;
-    destroyHls();
-    cameraError.value = 'HLS 播放失败，已回退为图片流';
+    if (!data.fatal || hlsPlayer !== player) return;
+    console.warn('[HLS] fatal', data.type, data.details);
+    player.destroy();
+    hlsPlayer = null;
+    scheduleHlsRetry();
   });
-  player.on(Hls.Events.MANIFEST_PARSED, () => void video.play().catch(() => undefined));
+  player.on(Hls.Events.MANIFEST_PARSED, () => {
+    hlsRetries = 0;
+    hlsHint.value = '';
+    void video.play().catch(() => undefined);
+  });
   player.loadSource(hlsUrl.value);
   player.attachMedia(video);
 };
@@ -579,10 +650,11 @@ const pollVideoState = async () => {
   try {
     const state = (await getVideoState(id)).data;
     if (id !== runningVideoId.value) return;
-    cameraError.value = state.error ?? '';
+    cameraError.value = state.error ?? state.inferError ?? '';
+    hlsEncoder.value = state.hlsEncoder ?? '';
     detections.value = state.detections ?? [];
     if (state.frameWidth) frameSize.value = `${state.frameWidth} × ${state.frameHeight}`;
-    // 后端 HLS 就绪后切换到 <video> 播放
+    // 后端 HLS 就绪后切换到 <video> 播放；图片流在下方兜底
     if (state.hlsReady) {
       hlsHint.value = '';
       void startHlsPlayback();
@@ -616,9 +688,9 @@ const startOverlayLoop = () => {
 };
 const stopOverlayLoop = () => cancelAnimationFrame(overlayFrameId);
 
-const stopServerSource = () => {
+const stopServerSource = (stopReason = '未知') => {
   stopOverlayLoop();
-  destroyHls();
+  resetHlsState();
   hlsHint.value = '';
   if (statePollTimer) {
     clearInterval(statePollTimer);
@@ -627,8 +699,13 @@ const stopServerSource = () => {
   const id = runningVideoId.value;
   runningVideoId.value = '';
   streamUrl.value = '';
-  if (id) void stopVideoDetect(id).catch(() => undefined);
+  if (id) void stopVideoDetect(id, stopReason).catch(() => undefined);
 };
+
+/** 正在服务端取流时使用的算法集合（用于判断绑定是否真的变化） */
+let runningAlgorithmKey = '';
+const algorithmKey = (ids: Array<number | string>) =>
+  [...ids].map((id) => String(id)).sort().join(',');
 
 const startRtspSource = async () => {
   const source = selectedVideo.value;
@@ -644,10 +721,12 @@ const startRtspSource = async () => {
   cameraError.value = '';
   cameraStarting.value = true;
   // 每次启动都重置播放器状态，重新尝试 HLS
-  destroyHls();
-  hlsFailed.value = false;
+  resetHlsState();
   try {
     await startVideoDetect(source.id, boundAlgorithmIds.value);
+    runningAlgorithmKey = algorithmKey(boundAlgorithmIds.value);
+    // 启动后让按钮失去焦点，避免键盘回车/空格再次触发“停止”
+    (document.activeElement as HTMLElement | null)?.blur();
     startOverlayLoop();
     runningVideoId.value = String(source.id);
     streamUrl.value = `${import.meta.env.VITE_APP_BASE_API}/algorithm/video/${source.id}/stream?token=${encodeURIComponent(getToken() ?? '')}`;
@@ -660,6 +739,27 @@ const startRtspSource = async () => {
   } finally {
     cameraStarting.value = false;
   }
+};
+
+/** 算法绑定变化时重新下发启动请求：后端对配置不变的请求是幂等的，变化时才替换任务；不发送 stop、不清空播放器 */
+const restartServerDetect = async () => {
+  const source = selectedVideo.value;
+  if (!source || !runningVideoId.value || !boundAlgorithmIds.value.length) return;
+  try {
+    await startVideoDetect(source.id, boundAlgorithmIds.value);
+    runningAlgorithmKey = algorithmKey(boundAlgorithmIds.value);
+  } catch (error: any) {
+    cameraError.value = error?.message || '重新启动取流失败';
+  }
+};
+
+const handleStopButton = async () => {
+  try {
+    await proxy?.$modal.confirm('确认停止取流吗？停止后画面与检测结果将结束。');
+  } catch {
+    return;
+  }
+  stopCamera('button');
 };
 
 const startSelectedSource = () => {
@@ -677,8 +777,7 @@ const handleVideoSourceChange = () => {
   detections.value = [];
   frameSize.value = '';
   cameraError.value = '';
-  destroyHls();
-  hlsFailed.value = false;
+  resetHlsState();
 };
 
 /** ======================== 采集 & 推理 ======================== */
@@ -807,10 +906,9 @@ const loadLabelColors = async () => {
 watch(
   boundAlgorithmIds,
   () => {
-    // 服务端取流时后端使用的是启动时的算法，绑定变化后需要重新启动取流任务
-    if (cameraActive.value && isRtspSource.value) {
-      stopCamera();
-      void startRtspSource();
+    // 服务端取流时后端使用的是启动时的算法：只有算法集合真的变化才重启，且不发送 stop（否则会清空正在播放的 HLS）
+    if (cameraActive.value && isRtspSource.value && algorithmKey(boundAlgorithmIds.value) !== runningAlgorithmKey) {
+      void restartServerDetect();
       return;
     }
     void nextTick(drawOverlay);
@@ -837,7 +935,7 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', handleWindowResize);
-  stopCamera();
+  stopCamera('unmount');
 });
 </script>
 
@@ -898,11 +996,10 @@ onBeforeUnmount(() => {
 
 .camera-stage {
   position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
   width: 100%;
-  min-height: 320px;
+  /* 固定宽高比：无论图片流还是 HLS 视频，容器尺寸都不变，避免切换时页面跳动 */
+  aspect-ratio: 16 / 9;
   overflow: hidden;
   background: #101418;
   border-radius: 8px;
@@ -913,10 +1010,27 @@ onBeforeUnmount(() => {
 }
 
 .camera-video {
+  position: absolute;
+  inset: 0;
   display: block;
   width: 100%;
-  height: auto;
-  background: #101418;
+  height: 100%;
+  object-fit: contain;
+  background: transparent;
+}
+
+/* HLS 视频叠加在图片流之上；加载中或失败时透出下层的图片流 */
+.camera-video-overlay {
+  z-index: 1;
+}
+
+/* 状态行固定单行，文字变化不会改变布局高度 */
+.stream-status {
+  height: 20px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .camera-overlay {

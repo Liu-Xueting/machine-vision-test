@@ -50,4 +50,6 @@ export interface VideoStateVO {
   hlsReady?: boolean;
   /** HLS 出错原因（如未安装 ffmpeg） */
   hlsError?: string | null;
+  /** 实际使用的视频编码器 */
+  hlsEncoder?: string;
 }
